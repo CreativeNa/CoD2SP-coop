@@ -4613,6 +4613,29 @@ coop_duhoc_hide_puppet()
 }
 '@
     }
+    elseif ($lv -eq 'matmata' -or $lv -eq 'toujane' -or $lv -eq 'eldaba') {
+        $lvCode = $lvCode -replace 'coop_orig_main\(\)\s*\{', "coop_orig_main()`n{`n`tlevel.coop_rhine_hide = true;`n`tlevel thread coop_intro_unlink_unhide();"
+        $lvCode = $lvCode -replace 'level\.player\s+unlink\s*\(\s*\)\s*;', "level.player unlink(); level.coop_unlinked = true;"
+        $lvCode += @'
+
+coop_intro_unlink_unhide()
+{
+	while (!isdefined(level.coop_unlinked))
+		wait 0.1;
+	while (coop_peer_stance() == 4)
+		wait 0.1;
+	level.coop_rhine_hide = undefined;
+	if (isdefined(level.coop_puppet))
+	{
+		p = level.coop_puppet;
+		if (isdefined(p.coop_p2) && p.coop_p2 != 0 && isdefined(p.coop_b))
+			p.coop_b show();
+		else
+			p show();
+	}
+}
+'@
+    }
     $entries[$lv] = $lvCode + $coop
 }
 # the stock maps/_utility.gsc with two hooks: flag_set reports a new flag to the partner (coop_flag_local), flag_clear marks it as a toggle
