@@ -2055,6 +2055,7 @@ coop_pose_move()
             if (ty == 4) reloadfree = busyuntil;   // the reload clip plays until then: a key press must not restart it
             cur = -1;
         }
+        level.coop_puppet = self;
         level.coop_puppet_origin = self.origin;
         if (gettime() < busyuntil)
         {
@@ -4229,7 +4230,72 @@ foreach ($lv in $Levels) {
     $o = Get-FromIwd $GameDir "maps/$lv.gsc"
     $m = [regex]::Match($o, '(?m)^main\s*\(\s*\)')
     if (-not (RequirePatch $m.Success "maps/$lv.gsc: no main() to wrap")) { continue }
-    $entries[$lv] = $o.Remove($m.Index, $m.Length).Insert($m.Index, 'coop_orig_main()') + $coop
+    $lvCode = $o.Remove($m.Index, $m.Length).Insert($m.Index, 'coop_orig_main()')
+    if ($lv -eq 'rhine') {
+        $rm = [regex]::Match($lvCode, 'level\.buffalo\s+useby\s*\(\s*level\.player\s*\)\s*;')
+        if (RequirePatch $rm.Success "maps/rhine.gsc: level.buffalo useby (level.player) not found") {
+            $rhineHook = @"
+	if (coop_is_guest() && coop_link_active())
+	{
+		level thread coop_rhine_guest_ride();
+		return;
+	}
+	level.buffalo useby (level.player);
+	level thread coop_rhine_buffalo_puppet();
+"@
+            $lvCode = $lvCode.Remove($rm.Index, $rm.Length).Insert($rm.Index, $rhineHook)
+            $lvCode += @'
+
+coop_rhine_guest_ride()
+{
+	anchor = spawn("script_origin", level.buffalo.origin);
+	anchor linkto(level.buffalo, "tag_body", (-38, 0, 26), (0, 0, 0));
+	level.player linkto(anchor);
+	wait 0.5;
+	if (isdefined(level.buffalo))
+		level.player setplayerangles(level.buffalo.angles);
+	level thread coop_rhine_buffalo_puppet();
+	level.buffalo waittill("reached_end_node");
+	wait 2.5;
+	level.player unlink();
+	if (isdefined(anchor))
+		anchor delete();
+	level.buffalo makevehicleusable();
+	level thread destroy_buffalo(level.buffalo);
+	level.landed = true;
+	level notify("landed");
+}
+
+coop_rhine_buffalo_puppet()
+{
+	while (!isdefined(level.landed) && (!isdefined(level.coop_puppet) || !isdefined(level.buffalo)))
+		wait 0.1;
+	if (isdefined(level.landed) || !isdefined(level.coop_puppet) || !isdefined(level.buffalo))
+		return;
+	p = level.coop_puppet;
+	p.coop_veh = true;
+	if (coop_is_guest())
+	{
+		p linkto(level.buffalo, "tag_body", (42, 0, 32), (0, 0, 0));
+		if (coop_p2_ready())
+			p coop_p2_set(9);
+	}
+	else
+	{
+		p linkto(level.buffalo, "tag_body", (-38, 0, 26), (0, 0, 0));
+	}
+	while (!isdefined(level.landed) && isdefined(level.buffalo) && isdefined(p))
+		wait 0.1;
+	if (isdefined(p))
+	{
+		p unlink();
+		p.coop_veh = undefined;
+	}
+}
+'@
+        }
+    }
+    $entries[$lv] = $lvCode + $coop
 }
 # the stock maps/_utility.gsc with two hooks: flag_set reports a new flag to the partner (coop_flag_local), flag_clear marks it as a toggle
 $util = Get-FromIwd $GameDir "maps/_utility.gsc"
