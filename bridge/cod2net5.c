@@ -2129,29 +2129,41 @@ static BOOL CALLBACK FindWnd(HWND h, LPARAM l) {
 static LONG g_origStyle, g_origEx; static RECT g_origRect; static int g_haveOrig;
 static void ApplyBorderless(int on) {
     HWND h = NULL; EnumWindows(FindWnd, (LPARAM)&h);
-    if (!h) return;
+    if (!h || IsIconic(h)) return;
     RECT r, c; GetWindowRect(h, &r); GetClientRect(h, &c);
     LONG st = GetWindowLongA(h, GWL_STYLE), ex = GetWindowLongA(h, GWL_EXSTYLE);
     LOGF("window: %s requested; now style %08lX rect %ld,%ld %ldx%ld client %ldx%ld", on ? "borderless" : "normal",
          st, r.left, r.top, r.right - r.left, r.bottom - r.top, c.right, c.bottom);
     if (on) {
+        static int fsSwitched = 0;
+        int fs = 0, run = 0;
+        if (!fsSwitched && DvarInt("r_fullscreen", &fs) && fs != 0) {
+            DvarInt("sv_running", &run);
+            if (!run) {
+                fsSwitched = 1;
+                if (CbufAdd("set r_fullscreen 0; vid_restart\n")) {
+                    LOGF("window: switching r_fullscreen 1 -> 0 (vid_restart) for flicker-free borderless");
+                    return;
+                }
+            }
+        }
         if (st & WS_CAPTION) { g_origStyle = st; g_origEx = ex; g_origRect = r; g_haveOrig = 1; }
         else {
             MONITORINFO m2; m2.cbSize = sizeof m2;
             GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &m2);
-            LOGF("window: already borderless, covering the whole monitor above the taskbar");
-            SetWindowPos(h, HWND_TOPMOST, m2.rcMonitor.left, m2.rcMonitor.top, m2.rcMonitor.right - m2.rcMonitor.left,
+            LOGF("window: already borderless, covering the whole monitor (HWND_NOTOPMOST)");
+            SetWindowPos(h, HWND_NOTOPMOST, m2.rcMonitor.left, m2.rcMonitor.top, m2.rcMonitor.right - m2.rcMonitor.left,
                          m2.rcMonitor.bottom - m2.rcMonitor.top, SWP_NOACTIVATE);
             goto done;
         }
         MONITORINFO mi; mi.cbSize = sizeof mi;
         GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi);
-        /* the whole monitor: D3D stretches the 1920x1071 back buffer over the client area, so no strip is left */
+        /* the whole monitor: D3D stretches the back buffer over the client area, so no strip is left */
         int cw = mi.rcMonitor.right - mi.rcMonitor.left, ch = mi.rcMonitor.bottom - mi.rcMonitor.top;
         int x = mi.rcMonitor.left, y = mi.rcMonitor.top;
         SetWindowLongA(h, GWL_STYLE, (st & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU)) | WS_POPUP | WS_VISIBLE);
         SetWindowLongA(h, GWL_EXSTYLE, ex & ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE));
-        SetWindowPos(h, HWND_TOPMOST, x, y, cw, ch, SWP_FRAMECHANGED | SWP_SHOWWINDOW);   /* above the taskbar */
+        SetWindowPos(h, HWND_NOTOPMOST, x, y, cw, ch, SWP_FRAMECHANGED | SWP_SHOWWINDOW);   /* no TOPMOST: clean Alt-Tab without flicker */
     } else {
         if (st & WS_CAPTION) { LOGF("window: already normal"); return; }
         LONG nst = g_haveOrig ? g_origStyle : (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE);
@@ -2799,7 +2811,7 @@ static DWORD WINAPI WIN(LPVOID p) {
         }
         if (strcmp(want, applied)) {
             HWND h = NULL; EnumWindows(FindWnd, (LPARAM)&h);
-            if (!h) continue;
+            if (!h || IsIconic(h)) continue;
             if (!strcmp(want, "on") || *applied) ApplyBorderless(!strcmp(want, "on"));
             strcpy(applied, want);
         }
