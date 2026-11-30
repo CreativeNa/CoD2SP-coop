@@ -819,7 +819,8 @@ static DWORD WINAPI UDP(LPVOID p) {
                 unsigned long peerAddrSnap = g_peerAddr;
                 LeaveCriticalSection(&L);
                 allowed = SecPeerAdmit(g_mode, peerKnownSnap, g_peerAuto, fsrc == peerAddrSnap,
-                                       isPose, isHello, tokSnap, b, peerStale);
+                                       isPose, isHello, tokSnap, b,
+                                       peerStale || (peerKnownSnap && fsrc == peerAddrSnap && (isPose || isHello)));
             }
             if (!allowed) {
                 static DWORD lastBadLog = 0; static unsigned long lastBadSrc = 0; DWORD tnow = GetTickCount();
@@ -1233,7 +1234,7 @@ static DWORD WINAPI UDP(LPVOID p) {
                 memset(g_hitSeen, 0, sizeof g_hitSeen); g_hitSeenN = 0;
                 LeaveCriticalSection(&L);
                 LOGF("peer learned: %s (first pose packet)", inet_ntoa(from.sin_addr));
-            } else if (peerStale && src == g_peerAddr && tok != g_peerTok) {
+            } else if (src == g_peerAddr && tok != g_peerTok) {
                 /* same PC, new process: the old session token is gone, the silence rule allows it */
                 EnterCriticalSection(&L);
                 g_peerTok = tok; g_lastSeq = -1;

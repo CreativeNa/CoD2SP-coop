@@ -4697,6 +4697,33 @@ coop_intro_unlink_unhide()
 }
 '@
     }
+    elseif ($lv -eq 'demolition') {
+        $lvCode = $lvCode -replace 'coop_orig_main\(\)\s*\{', "coop_orig_main()`n{`n`tlevel thread coop_demolition_got_tnt_sync();"
+        $lvCode = $lvCode -replace 'level\.totaltnt\+\+;\r?\n\s*trigger waittill \("trigger"\);', "level.totaltnt++;`n`ttrigger thread coop_demolition_tnt_recv(position);`n`ttrigger waittill (`"trigger`");`n`tif (!isdefined(trigger.coop_remote))`n`t`tmaps\_utility::flag_set(`"coop_tnt_`" + position);"
+        $lvCode += @'
+
+coop_demolition_got_tnt_sync()
+{
+	while (!isdefined(level.flag) || !isdefined(level.flag["tnt_objective"]))
+		wait 0.2;
+	maps\_utility::flag_wait("tnt_objective");
+	if (isdefined(level.flag["player_got_explosives"]) && !level.flag["player_got_explosives"])
+		maps\_utility::flag_set("player_got_explosives");
+}
+
+coop_demolition_tnt_recv(pos)
+{
+	self endon("death");
+	self endon("trigger");
+	fk = "coop_tnt_" + pos;
+	if (!isdefined(level.flag) || !isdefined(level.flag[fk]))
+		maps\_utility::flag_init(fk);
+	maps\_utility::flag_wait(fk);
+	self.coop_remote = 1;
+	self notify("trigger", level.player);
+}
+'@
+    }
     $entries[$lv] = $lvCode + $coop
 }
 # the stock maps/_utility.gsc with two hooks: flag_set reports a new flag to the partner (coop_flag_local), flag_clear marks it as a toggle
