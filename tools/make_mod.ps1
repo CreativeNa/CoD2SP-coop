@@ -2061,11 +2061,32 @@ coop_pose_move()
         }
         level.coop_puppet = self;
         level.coop_puppet_origin = self.origin;
-        if (isdefined(level.coop_rhine_hide))
+        pd = 999;
+        if (isdefined(level.player) && isdefined(level.player.origin))
+        {
+            po = level.player.origin;
+            so = self.origin;
+            if (abs(so[2] - po[2]) < 72)
+                pd = distance((so[0], so[1], 0), (po[0], po[1], 0));
+        }
+        if (pd < 17)
+            self.coop_near_hid = 1;
+        else if (pd > 20)
+            self.coop_near_hid = undefined;
+        if (isdefined(level.coop_rhine_hide) || isdefined(self.coop_near_hid))
         {
             self hide();
             if (isdefined(self.coop_b))
                 self.coop_b hide();
+            self.coop_was_hid = 1;
+        }
+        else if (isdefined(self.coop_was_hid))
+        {
+            self.coop_was_hid = undefined;
+            if (isdefined(self.coop_p2) && self.coop_p2 != 0 && isdefined(self.coop_b))
+                self.coop_b show();
+            else
+                self show();
         }
         if (gettime() < busyuntil)
         {
@@ -4449,7 +4470,7 @@ coop_kill_recv()
 # heartbeat: the bridge sends a packet every 40 ms even when the peer stands still, so coop_peer_seq() not changing for 5 s means the link is
 # gone: the puppet is hidden (reversible, no respawn) and shown again when packets return
 $net7Body = $net7Body -replace '(?m)^(\s*)(lastx = rx;)(\r?\n\s*lasty = ry;\r?\n\s*still = 0;\r?\n\s*i = 0;)', "`$1lastsq = coop_peer_seq();`n`$1quiet = 0;`n`$1hidden = 0;`n`$1`$2`$3"
-$net7Body = $net7Body -replace '(?m)^(\s*)ry = pv\[1\];(\r?\n\s*\r?\n\s*if \(rx != lastx)', "`$1ry = pv[1];`n`$1if (isdefined(level.coop_rhine_hide))`n`$1{`n`$1    puppet hide();`n`$1    if (isdefined(puppet.coop_b))`n`$1        puppet.coop_b hide();`n`$1}`n`$1sq = coop_peer_seq();`n`$1if (sq != lastsq)`n`$1{`n`$1    lastsq = sq;`n`$1    quiet = 0;`n`$1    if (hidden)`n`$1    {`n`$1        if (!isdefined(level.coop_rhine_hide))`n`$1        {`n`$1            if (isdefined(puppet.coop_p2) && puppet.coop_p2 != 0 && isdefined(puppet.coop_b))`n`$1                puppet.coop_b show();`n`$1            else`n`$1                puppet show();`n`$1        }`n`$1        hidden = 0;`n`$1        iprintln(`"COOPN peer is back`");`n`$1    }`n`$1}`n`$1else`n`$1{`n`$1    quiet = quiet + 1;`n`$1    if (quiet == 100 && !hidden)`n`$1    {`n`$1        puppet hide();`n`$1        if (isdefined(puppet.coop_b))`n`$1            puppet.coop_b hide();`n`$1        hidden = 1;`n`$1        iprintln(`"COOPN peer lost`");`n`$1    }`n`$1}`$2"
+$net7Body = $net7Body -replace '(?m)^(\s*)ry = pv\[1\];(\r?\n\s*\r?\n\s*if \(rx != lastx)', "`$1ry = pv[1];`n`$1if (isdefined(level.coop_rhine_hide) || isdefined(puppet.coop_near_hid))`n`$1{`n`$1    puppet hide();`n`$1    if (isdefined(puppet.coop_b))`n`$1        puppet.coop_b hide();`n`$1}`n`$1sq = coop_peer_seq();`n`$1if (sq != lastsq)`n`$1{`n`$1    lastsq = sq;`n`$1    quiet = 0;`n`$1    if (hidden)`n`$1    {`n`$1        if (!isdefined(level.coop_rhine_hide) && !isdefined(puppet.coop_near_hid))`n`$1        {`n`$1            if (isdefined(puppet.coop_p2) && puppet.coop_p2 != 0 && isdefined(puppet.coop_b))`n`$1                puppet.coop_b show();`n`$1            else`n`$1                puppet show();`n`$1        }`n`$1        hidden = 0;`n`$1        iprintln(`"COOPN peer is back`");`n`$1    }`n`$1}`n`$1else`n`$1{`n`$1    quiet = quiet + 1;`n`$1    if (quiet == 100 && !hidden)`n`$1    {`n`$1        puppet hide();`n`$1        if (isdefined(puppet.coop_b))`n`$1            puppet.coop_b hide();`n`$1        hidden = 1;`n`$1        iprintln(`"COOPN peer lost`");`n`$1    }`n`$1}`$2"
 
 $net7Body = $net7Body -replace 'lastsq = coop_peer_seq\(\);', "lastsq = coop_peer_seq();`n    lastst = 0;"
 $net7Body = $net7Body -replace 'if \(rx != lastx \|\| ry != lasty\)', "pst = coop_peer_stance();`n        go = 0;`n        if (rx != lastx || ry != lasty || pst >= 3 || lastst >= 3)`n            go = 1;`n        lastst = pst;`n        if (go)"
@@ -4536,6 +4557,35 @@ coop_rhine_hide_puppet()
 }
 '@
         }
+    }
+    elseif ($lv -eq 'decoytown') {
+        $lvCode = $lvCode -replace 'coop_orig_main\(\)\s*\{', "coop_orig_main()`n{`n`tlevel thread coop_decoytown_hide_puppet();"
+        $lvCode += @'
+
+coop_decoytown_hide_puppet()
+{
+	for (;;)
+	{
+		if (coop_peer_stance() == 4)
+		{
+			level.coop_rhine_hide = true;
+		}
+		else if (isdefined(level.coop_rhine_hide))
+		{
+			level.coop_rhine_hide = undefined;
+			if (isdefined(level.coop_puppet))
+			{
+				p = level.coop_puppet;
+				if (isdefined(p.coop_p2) && p.coop_p2 != 0 && isdefined(p.coop_b))
+					p.coop_b show();
+				else
+					p show();
+			}
+		}
+		wait 0.1;
+	}
+}
+'@
     }
     $entries[$lv] = $lvCode + $coop
 }
