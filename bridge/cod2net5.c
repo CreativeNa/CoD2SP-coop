@@ -2806,6 +2806,78 @@ static DWORD WINAPI WIN(LPVOID p) {
     }
 }
 
+static HMODULE g_selfMod = NULL;
+
+static DWORD WINAPI BridgeBoot(LPVOID p) {
+    (void)p;
+    if (g_quit) return 0;
+    { WSADATA w; WSAStartup(MAKEWORD(2, 2), &w); }
+    char cp[MAX_PATH]; PathIn(cp, sizeof cp, "coop_net.csv");
+    long csvsize = 0;
+    { FILE* t0 = fopen(cp, "rb"); if (t0) { fseek(t0, 0, SEEK_END); csvsize = ftell(t0); fclose(t0); } }
+    if (csvsize > 4L * 1024 * 1024) csvsize = 0;                  /* an old file above 4 MB is started again */
+    CSVF = fopen(cp, csvsize == 0 ? "w" : "a");
+    if (CSVF && csvsize == 0) fprintf(CSVF, "wall,t_ms,dir,seq,x,y,z,yaw,note\n");
+    {   char wp[MAX_PATH]; PathIn(wp, sizeof wp, "coop_world.csv");   /* a measurement, not a log: a fresh file per game start */
+        WLOGF = fopen(wp, "w");
+        if (WLOGF) fprintf(WLOGF, "wall,t_ms,role,map,side,key,idx,alive,hp,x,y,z,wid,ent\n"); }
+    BU = (unsigned char*)malloc(CH);
+
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fa; DWORD sz = 0;
+        char ex[MAX_PATH]; GetModuleFileNameA(NULL, ex, MAX_PATH);   // only the size is logged, never the path
+        if (GetFileAttributesExA(ex, GetFileExInfoStandard, &fa)) sz = fa.nFileSizeLow;
+        unsigned long gcrc = 0; int gcrcOk = 0;                      // CRC-32 of the exe (identifies the build in a log; the installer checks SHA-256)
+        if (sz && sz < 40u * 1024u * 1024u) {
+            FILE* gf = fopen(ex, "rb");
+            unsigned char* gb = gf ? (unsigned char*)malloc(sz) : NULL;
+            if (gb && fread(gb, 1, sz, gf) == sz) { gcrc = Crc32Buf(gb, sz); gcrcOk = 1; }
+            free(gb); if (gf) fclose(gf);
+        }
+        g_buildKnown = ((sz == 662528 && gcrcOk && gcrc == 0xB274602Eul) || (sz == 25980416)) ? 1 : 0;
+        const char* gtag = (sz == 662528 && gcrcOk && gcrc == 0xB274602Eul) ? "the Steam build" : (sz == 25980416) ? "size of the retail 1.3 build" : "NOT a build we know: the engine hooks may not apply (see the proxy's 'script hooks' lines)";
+        LOGF("=== %s, built %s %s, game exe %lu bytes, crc32 %08lX (%s), pid %lu ===", BRIDGE_VERSION, __DATE__, __TIME__, sz, gcrc, gtag, GetCurrentProcessId());
+    }
+    if (g_quit) return 0;
+    ReadPeer();
+    int pf = ReadPort();
+    // Who loaded us decides the mode. The d3d9 proxy loads "cod2net5.dll" (autoload: the in-game menu drives us); the
+    // launcher's injected copies are named cod2net5_<n>.dll (files drive us). Leftover coop_port.txt / coop_peer.txt
+    // from an earlier launcher run must not override the menu: that cost a test (the menu was ignored).
+    char self[MAX_PATH]; DWORD sn = GetModuleFileNameA(g_selfMod, self, MAX_PATH);
+    const char* selfBase = strrchr(self, '\\'); selfBase = selfBase ? selfBase + 1 : self;
+    // "cod2net5.dll" (loaded directly) or "cod2net5_live_<n>.dll" (the proxy's reloadable copy) = autoload; the launcher's
+    // injected copies are "cod2net5_<digits>.dll" and do NOT match the second form
+    int autoloaded = sn && (!_stricmp(selfBase, "cod2net5.dll") || !_strnicmp(selfBase, "cod2net5_live_", 14));
+    if (autoloaded && (g_hasPeer || pf > 0)) {
+        LOGF("autoloaded: ignoring leftover coop_port.txt / coop_peer.txt (the in-game menu decides; 'uninstall' removes them)");
+        g_hasPeer = 0; g_peerAuto = 0; g_peerKnown = 0; g_peerTok = 0; g_logPort = 0; pf = 0;
+    }
+    g_fileMode = (g_hasPeer || pf > 0);
+    if (g_fileMode) {
+        g_listenPort = pf ? pf : PORT; g_tag = g_listenPort;
+        if (g_hasPeer && g_logPort && !g_peerAuto) OpenLogSink(g_peerIp, g_logPort);
+        InterlockedExchange(&g_enabled, 1);
+        LOGF("mode: files (coop_port.txt / coop_peer.txt), listen %d", g_listenPort);
+    } else {
+        LOGF("mode: in-game menu (open Co-op in the main menu and click Host or Join); nothing listens until then");
+    }
+    ReadLastHost();
+    if (g_quit) return 0;
+    // the thread handles are kept: CoopStop waits for them before the DLL can be freed
+    ThreadsStart(UDP, "udp", LOGF);
+    ThreadsStart(WORK, "work", LOGF);
+    ThreadsStart(STACKSAMP, "stacksamp", LOGF);
+    ThreadsStart(CTRL, "ctrl", LOGF);
+    if (!g_fileMode) ThreadsStart(WIN, "win", LOGF);
+    ThreadsStart(SAVESYNC, "savesync", LOGF);
+    if (!g_fileMode) {   // menu mode only: both are idle until Host / Join-auto is chosen
+        ThreadsStart(BEACON, "beacon", LOGF);
+        ThreadsStart(DISC, "discover", LOGF);
+    }
+    return 0;
+}
+
 BOOL APIENTRY DllMain(HMODULE m, DWORD r, LPVOID x) {
     (void)x;
     if (r == DLL_PROCESS_ATTACH) {
@@ -2817,10 +2889,10 @@ BOOL APIENTRY DllMain(HMODULE m, DWORD r, LPVOID x) {
         base = base ? base + 1 : exe;
         if (!en || _stricmp(base, "CoD2SP_s.exe") != 0) return TRUE;
         DisableThreadLibraryCalls(m);
+        g_selfMod = m;
         InitializeCriticalSection(&L);
         InitializeCriticalSection(&LSCAN);
         QueryPerformanceFrequency(&g_qf);
-        { WSADATA w; WSAStartup(MAKEWORD(2, 2), &w); }
         InitDir();
         // opened before the threads start: otherwise the first lines are dropped
         char lp[MAX_PATH]; PathIn(lp, sizeof lp, "coop5.log"); strncpy(g_logPath, lp, sizeof g_logPath - 1); g_logPath[sizeof g_logPath - 1] = 0;
@@ -2840,69 +2912,11 @@ BOOL APIENTRY DllMain(HMODULE m, DWORD r, LPVOID x) {
         g_mutex = mx;
         if (mx && GetLastError() == ERROR_ALREADY_EXISTS) {
             LOGF("another bridge is already running in this game process: this copy (%s) does nothing. Restart the game to load a new version.", BRIDGE_VERSION);
+            CloseHandle(mx); g_mutex = NULL;
+            if (F) { FILE* f = F; F = NULL; fclose(f); }
             return TRUE;
         }
-        char cp[MAX_PATH]; PathIn(cp, sizeof cp, "coop_net.csv");
-        long csvsize = 0;
-        { FILE* t0 = fopen(cp, "rb"); if (t0) { fseek(t0, 0, SEEK_END); csvsize = ftell(t0); fclose(t0); } }
-        if (csvsize > 4L * 1024 * 1024) csvsize = 0;                  /* an old file above 4 MB is started again */
-        CSVF = fopen(cp, csvsize == 0 ? "w" : "a");
-        if (CSVF && csvsize == 0) fprintf(CSVF, "wall,t_ms,dir,seq,x,y,z,yaw,note\n");
-        {   char wp[MAX_PATH]; PathIn(wp, sizeof wp, "coop_world.csv");   /* a measurement, not a log: a fresh file per game start */
-            WLOGF = fopen(wp, "w");
-            if (WLOGF) fprintf(WLOGF, "wall,t_ms,role,map,side,key,idx,alive,hp,x,y,z,wid,ent\n"); }
-        BU = (unsigned char*)malloc(CH);
-
-        {
-            WIN32_FILE_ATTRIBUTE_DATA fa; DWORD sz = 0;
-            char ex[MAX_PATH]; GetModuleFileNameA(NULL, ex, MAX_PATH);   // only the size is logged, never the path
-            if (GetFileAttributesExA(ex, GetFileExInfoStandard, &fa)) sz = fa.nFileSizeLow;
-            unsigned long gcrc = 0; int gcrcOk = 0;                      // CRC-32 of the exe (identifies the build in a log; the installer checks SHA-256)
-            if (sz && sz < 40u * 1024u * 1024u) {
-                FILE* gf = fopen(ex, "rb");
-                unsigned char* gb = gf ? (unsigned char*)malloc(sz) : NULL;
-                if (gb && fread(gb, 1, sz, gf) == sz) { gcrc = Crc32Buf(gb, sz); gcrcOk = 1; }
-                free(gb); if (gf) fclose(gf);
-            }
-            g_buildKnown = ((sz == 662528 && gcrcOk && gcrc == 0xB274602Eul) || (sz == 25980416)) ? 1 : 0;
-            const char* gtag = (sz == 662528 && gcrcOk && gcrc == 0xB274602Eul) ? "the Steam build" : (sz == 25980416) ? "size of the retail 1.3 build" : "NOT a build we know: the engine hooks may not apply (see the proxy's 'script hooks' lines)";
-            LOGF("=== %s, built %s %s, game exe %lu bytes, crc32 %08lX (%s), pid %lu ===", BRIDGE_VERSION, __DATE__, __TIME__, sz, gcrc, gtag, GetCurrentProcessId());
-        }
-        ReadPeer();
-        int pf = ReadPort();
-        // Who loaded us decides the mode. The d3d9 proxy loads "cod2net5.dll" (autoload: the in-game menu drives us); the
-        // launcher's injected copies are named cod2net5_<n>.dll (files drive us). Leftover coop_port.txt / coop_peer.txt
-        // from an earlier launcher run must not override the menu: that cost a test (the menu was ignored).
-        char self[MAX_PATH]; DWORD sn = GetModuleFileNameA(m, self, MAX_PATH);
-        const char* selfBase = strrchr(self, '\\'); selfBase = selfBase ? selfBase + 1 : self;
-        // "cod2net5.dll" (loaded directly) or "cod2net5_live_<n>.dll" (the proxy's reloadable copy) = autoload; the launcher's
-        // injected copies are "cod2net5_<digits>.dll" and do NOT match the second form
-        int autoloaded = sn && (!_stricmp(selfBase, "cod2net5.dll") || !_strnicmp(selfBase, "cod2net5_live_", 14));
-        if (autoloaded && (g_hasPeer || pf > 0)) {
-            LOGF("autoloaded: ignoring leftover coop_port.txt / coop_peer.txt (the in-game menu decides; 'uninstall' removes them)");
-            g_hasPeer = 0; g_peerAuto = 0; g_peerKnown = 0; g_peerTok = 0; g_logPort = 0; pf = 0;
-        }
-        g_fileMode = (g_hasPeer || pf > 0);
-        if (g_fileMode) {
-            g_listenPort = pf ? pf : PORT; g_tag = g_listenPort;
-            if (g_hasPeer && g_logPort && !g_peerAuto) OpenLogSink(g_peerIp, g_logPort);
-            InterlockedExchange(&g_enabled, 1);
-            LOGF("mode: files (coop_port.txt / coop_peer.txt), listen %d", g_listenPort);
-        } else {
-            LOGF("mode: in-game menu (open Co-op in the main menu and click Host or Join); nothing listens until then");
-        }
-        ReadLastHost();
-        // the thread handles are kept: CoopStop waits for them before the DLL can be freed
-        ThreadsStart(UDP, "udp", LOGF);
-        ThreadsStart(WORK, "work", LOGF);
-        ThreadsStart(STACKSAMP, "stacksamp", LOGF);
-        ThreadsStart(CTRL, "ctrl", LOGF);
-        if (!g_fileMode) ThreadsStart(WIN, "win", LOGF);
-        ThreadsStart(SAVESYNC, "savesync", LOGF);
-        if (!g_fileMode) {   // menu mode only: both are idle until Host / Join-auto is chosen
-            ThreadsStart(BEACON, "beacon", LOGF);
-            ThreadsStart(DISC, "discover", LOGF);
-        }
+        ThreadsStart(BridgeBoot, "boot", LOGF);
     }
     return TRUE;
 }

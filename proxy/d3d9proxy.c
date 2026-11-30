@@ -456,18 +456,11 @@ static void HangWatch(HWND* hwnd, DWORD* since, int* reported) {
     PLog("a hang report was written (coop_hang_*.txt)");
 }
 
-static DWORD WINAPI Watcher(LPVOID self) {
-    if (!IsSinglePlayerExe()) return 0;
-    char me[MAX_PATH];
-    DWORD n = GetModuleFileNameA((HMODULE)self, me, MAX_PATH);   // this proxy's own path -> the folder
-    if (!n || n >= MAX_PATH) return 0;
-    char* sl = strrchr(me, '\\');
-    if (!sl) return 0;
-    sl[1] = 0;
-    strcpy(g_dir, me);
+static HMODULE g_self = NULL;
+static INIT_ONCE g_initOnce = INIT_ONCE_STATIC_INIT;
 
-    KeepCrashFilter();
-    InstallScriptHooks();            // before any mission script is compiled: the lookups run at compile time
+static DWORD WINAPI Watcher(LPVOID self) {
+    (void)self;
     HWND hwnd = NULL; DWORD stuckSince = 0; int reported = 0;
 
     FILETIME last; DWORD lastSize = 0;
@@ -498,26 +491,43 @@ static DWORD WINAPI Watcher(LPVOID self) {
     }
 }
 
+static BOOL CALLBACK ProxyInitOnce(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
+    char sys[MAX_PATH];
+    UINT n = GetSystemDirectoryA(sys, MAX_PATH);                  // SysWOW64 for a 32-bit process on 64-bit Windows
+    if (n && n + 12 < MAX_PATH) {
+        strcat(sys, "\\d3d9.dll");
+        HMODULE real = LoadLibraryA(sys);
+        if (real) g_create = (PFN_CREATE)GetProcAddress(real, "Direct3DCreate9");
+    }
+    if (IsSinglePlayerExe()) {
+        char me[MAX_PATH];
+        DWORD mn = GetModuleFileNameA(g_self, me, MAX_PATH);
+        if (mn && mn < MAX_PATH) {
+            char* sl = strrchr(me, '\\');
+            if (sl) {
+                sl[1] = 0;
+                strcpy(g_dir, me);
+                KeepCrashFilter();
+                InstallScriptHooks();
+                HANDLE t = CreateThread(NULL, 0, Watcher, g_self, 0, NULL);
+                if (t) CloseHandle(t);
+            }
+        }
+    }
+    return TRUE;
+}
+
 BOOL APIENTRY DllMain(HMODULE m, DWORD reason, LPVOID reserved) {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
+        g_self = m;
         DisableThreadLibraryCalls(m);
-        HANDLE t = CreateThread(NULL, 0, Watcher, m, 0, NULL);   // never from DllMain itself: the loader lock is held here
-        if (t) CloseHandle(t);
     }
     return TRUE;
 }
 
 void* WINAPI Direct3DCreate9(UINT sdkVersion) {
-    if (!g_create) {
-        char sys[MAX_PATH];
-        UINT n = GetSystemDirectoryA(sys, MAX_PATH);                  // SysWOW64 for a 32-bit process on 64-bit Windows
-        if (!n || n + 12 >= MAX_PATH) return NULL;
-        strcat(sys, "\\d3d9.dll");
-        HMODULE real = LoadLibraryA(sys);
-        if (!real) return NULL;
-        g_create = (PFN_CREATE)GetProcAddress(real, "Direct3DCreate9");
-        if (!g_create) return NULL;
-    }
-    return g_create(sdkVersion);
+    InitOnceExecuteOnce(&g_initOnce, ProxyInitOnce, NULL, NULL);
+    return g_create ? g_create(sdkVersion) : NULL;
 }

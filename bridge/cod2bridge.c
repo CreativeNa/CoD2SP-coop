@@ -27,7 +27,7 @@
 
 #pragma comment(lib, "ws2_32.lib")
 
-#define LOG_PATH "C:\\Projectsssssss\\cod2-coop\\logs\\bridge.log"
+#define LOG_PATH "bridge.log"
 #define BIND_PORT 27099
 #define SENTINEL 12345.25f
 
@@ -134,7 +134,7 @@ static CVar resolve(const char *name, Region *regs, int nregs, int value_off) {
     unsigned char *st = find_cvar_struct(np, regs, nregs);
     if (!st) return c;
     c.cvar = st;
-    c.str = *(char **)(st + 4);
+    c.str = *(char **)(st + 8);
     // the value string lives in the game's zone heap; assume the mod padded it generously
     c.str_cap = c.str ? 63 : 0;
     c.ok = 1;
@@ -173,6 +173,7 @@ static DWORD WINAPI udp_thread(LPVOID param) {
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(s, (struct sockaddr *)&a, sizeof a) == SOCKET_ERROR) {
         logf_("bind 127.0.0.1:%d failed: %d", BIND_PORT, WSAGetLastError());
+        closesocket(s);
         return 1;
     }
     logf_("udp listening on 127.0.0.1:%d", BIND_PORT);

@@ -154,10 +154,28 @@ done:
 }
 
 static int sha256_file(const char* path, char hex[65]) {
-    size_t n = 0; unsigned char* b = read_file(path, &n);
-    if (!b) return 0;
-    int ok = sha256_buf(b, n, hex);
-    free(b);
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    BCRYPT_ALG_HANDLE a = NULL; BCRYPT_HASH_HANDLE h = NULL; DWORD objLen = 0, cb = 0; UCHAR d[32];
+    int ok = 0; PUCHAR obj = NULL;
+    unsigned char buf[65536];
+    if (BCryptOpenAlgorithmProvider(&a, BCRYPT_SHA256_ALGORITHM, NULL, 0) < 0) { fclose(f); return 0; }
+    if (BCryptGetProperty(a, BCRYPT_OBJECT_LENGTH, (PUCHAR)&objLen, sizeof objLen, &cb, 0) < 0) goto done;
+    obj = (PUCHAR)malloc(objLen);
+    if (!obj || BCryptCreateHash(a, &h, obj, objLen, NULL, 0, 0) < 0) goto done;
+    for (;;) {
+        size_t nr = fread(buf, 1, sizeof buf, f);
+        if (nr > 0 && BCryptHashData(h, buf, (ULONG)nr, 0) < 0) goto done;
+        if (nr < sizeof buf) { if (ferror(f)) goto done; break; }
+    }
+    if (BCryptFinishHash(h, d, 32, 0) < 0) goto done;
+    for (int i = 0; i < 32; i++) sprintf(hex + i * 2, "%02X", d[i]);
+    ok = 1;
+done:
+    if (h) BCryptDestroyHash(h);
+    if (a) BCryptCloseAlgorithmProvider(a, 0);
+    free(obj);
+    fclose(f);
     return ok;
 }
 
@@ -213,8 +231,11 @@ static int find_game(char* out, size_t cap) {
     if (GetCurrentDirectoryA(sizeof cwd, cwd) && try_game(cwd, out, cap)) return 1;
 
     char steam[MAX_PATH] = ""; DWORD sz = sizeof steam;
-    if (RegGetValueA(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath", RRF_RT_REG_SZ, NULL, steam, &sz) != ERROR_SUCCESS)
-        steam[0] = 0;
+    if (RegGetValueA(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath", RRF_RT_REG_SZ, NULL, steam, &sz) != ERROR_SUCCESS) {
+        sz = sizeof steam;
+        if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\Valve\\Steam", "InstallPath", RRF_RT_REG_SZ, NULL, steam, &sz) != ERROR_SUCCESS)
+            steam[0] = 0;
+    }
     for (char* p = steam; *p; p++) if (*p == '/') *p = '\\';
 
     char cand[MAX_PATH];
@@ -516,12 +537,13 @@ static int build_mod_iwd(const char* game, const char* dest) {
 
 static int mod_installed(const char* game, char* state, size_t cap) {
     char iwd[MAX_PATH], vf[MAX_PATH], ver[64] = "";
+    if (!cap) return 0;
     join(iwd, sizeof iwd, game, "main\\zz_coop.iwd");
-    if (!file_exists(iwd)) { strncpy(state, "not installed", cap); return 0; }
+    if (!file_exists(iwd)) { strncpy(state, "not installed", cap - 1); state[cap - 1] = 0; return 0; }
     join(vf, sizeof vf, game, "coop_mod_version.txt");
     FILE* f = fopen(vf, "r"); if (f) { if (fgets(ver, sizeof ver, f)) trim(ver); fclose(f); }
-    if (!strcmp(ver, VERSION)) { strncpy(state, "installed (current)", cap); return 1; }
-    strncpy(state, "installed, but a different version (run 'install' with the game closed)", cap);
+    if (!strcmp(ver, VERSION)) { strncpy(state, "installed (current)", cap - 1); state[cap - 1] = 0; return 1; }
+    strncpy(state, "installed, but a different version (run 'install' with the game closed)", cap - 1); state[cap - 1] = 0;
     return 0;
 }
 
@@ -623,6 +645,17 @@ static int cmd_uninstall(Opt* o) {
         if (!strcmp(files[i], "d3d9.dll") && !is_our_proxy(p)) { printf("  d3d9.dll is not ours: left alone\n"); continue; }
         if (DeleteFileA(p)) printf("  removed %s\n", files[i]);
         else { printf("  could not remove %s (windows error %lu; is the game running?)\n", files[i], GetLastError()); bad = 1; }
+    }
+    {
+        char pat[MAX_PATH]; join(pat, sizeof pat, o->game, "cod2net5_live_*.dll");
+        WIN32_FIND_DATAA fd; HANDLE h = FindFirstFileA(pat, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                char p[MAX_PATH]; join(p, sizeof p, o->game, fd.cFileName);
+                if (DeleteFileA(p)) printf("  removed %s\n", fd.cFileName);
+            } while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
     }
     printf("  logs (coop5.log, coop_net.csv) are kept.\n");
     return bad;

@@ -1094,8 +1094,11 @@ coop_tank_shot(ghost, p, ang)
         playfx(level.coop_fx_tankdist, mz);
     iprintln("COOPT shot hull=" + o[0] + " " + o[1] + " " + o[2] + " mz=" + mz[0] + " " + mz[1] + " " + mz[2] + " fw=" + fw[0] + " " + fw[1] + " " + fw[2]);
 
-    en = (mz[0] + fw[0] * 12000, mz[1] + fw[1] * 12000, mz[2] + fw[2] * 12000);
-    tr = bullettrace(mz, en, false, undefined);
+    aim = fw;
+    if (isdefined(ang))
+        aim = anglestoforward(ang);
+    en = (mz[0] + aim[0] * 12000, mz[1] + aim[1] * 12000, mz[2] + aim[2] * 12000);
+    tr = bullettrace(mz, en, false, ghost);
     hit = tr["position"];
     wait 0.4;
     if (isdefined(level.coop_fx_tankhit))
@@ -1139,6 +1142,8 @@ coop_fake_grenade(name, st, vel)
     if (smoke)
         mdl = "xmodel/projectile_us_smoke_grenade";
     ent = spawn("script_model", st);
+    if (!isdefined(ent))
+        return;
     if (isdefined(mdl))
         ent setmodel(mdl);
     // diagnostics of the smoke-grenade spin bug (coop_debug 1): weapon, model, start and where it comes to rest
@@ -1263,8 +1268,8 @@ coop_chan_publish()
     level.coop_fc = 0;
     for (;;)
     {
-        wn = level.player getcurrentweapon();
-        wi = coop_weapon_id(tolower(wn));
+        wn = tolower(level.player getcurrentweapon());
+        wi = coop_weapon_id(wn);
         // on a placed machine gun: the partner sees the gunner pose (ids 28 stand / 29 prone: the mg42_bipod_* entries of the table)
         if (coop_mounted_mg())
         {
@@ -3690,7 +3695,8 @@ coop_dev_view()
             if (isdefined(be) && isalive(be))
             {
                 pang = level.player getplayerangles();
-                bpos = level.player.origin + (sin(pang[1]) * 200, cos(pang[1]) * 200, 0);
+                bfw = anglestoforward((0, pang[1], 0));
+                bpos = level.player.origin + (bfw[0] * 200, bfw[1] * 200, 0);
                 be teleport(bpos, (0, pang[1] + 180, 0));
                 setcvar("coop_dev_bring", "");
                 coop_dbg("COOPDEV: moved " + bw + " in front of the player");
@@ -3715,7 +3721,8 @@ coop_dev_view()
             look = look - 360;
         while (look < -180)
             look = look + 360;
-        p = e.origin + (sin(ang) * 170, cos(ang) * 170, 55);   /* in front of the actor, at eye height: vector*float is not allowed in GSC, and its own spot puts the camera in the floor */
+        efw = anglestoforward((0, ang, 0));
+        p = e.origin + (efw[0] * 170, efw[1] * 170, 55);   /* in front of the actor, at eye height: vector*float is not allowed in GSC, and its own spot puts the camera in the floor */
         level.player setorigin(p);
         level.player setplayerangles((0, look, 0));
         setcvar("coop_dev_view", "");
@@ -4131,9 +4138,14 @@ coop_kill_recv()
                 }
                 else if (hits == 0)
                 {
-                    level.coop_kpend[level.coop_kpend.size] = kk;
-                    level.coop_kpendt[level.coop_kpendt.size] = gettime();
-                    coop_dbg("COOPKEY kill by key waits, nobody with this key is alive here yet: " + kk);
+                    if (level.coop_kpend.size >= 40)
+                        coop_dbg("COOPKEY kill by key dropped, pending list is full: " + kk);
+                    else
+                    {
+                        level.coop_kpend[level.coop_kpend.size] = kk;
+                        level.coop_kpendt[level.coop_kpendt.size] = gettime();
+                        coop_dbg("COOPKEY kill by key waits, nobody with this key is alive here yet: " + kk);
+                    }
                 }
                 else
                     coop_dbg("COOPKEY kill by key ambiguous here (" + hits + " alive with this key), nothing killed: " + kk);

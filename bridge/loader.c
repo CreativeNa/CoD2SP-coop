@@ -56,8 +56,11 @@ static int target_is_32(DWORD pid) {
 #ifdef _WIN64
         r = wow64 ? 1 : 0;      // x64 loader: 32-bit target runs under WOW64
 #else
-        (void)wow64;
-        r = 1;                  // x86 loader can only see 32-bit targets
+        BOOL selfWow = FALSE;
+        if (IsWow64Process(GetCurrentProcess(), &selfWow) && selfWow)
+            r = wow64 ? 1 : 0;  // x86 loader on 64-bit Windows: native 64-bit target has wow64 == FALSE
+        else
+            r = 1;              // native 32-bit Windows
 #endif
     }
     CloseHandle(p);
@@ -80,17 +83,17 @@ int main(int argc, char **argv) {
     if ((!exe && !pidArg) || !dllArg) { usage(); return 2; }
 
     char dll[MAX_PATH];
-    if (!GetFullPathNameA(dllArg, sizeof dll, dll, NULL)) { printf("bad dll path\n"); return 2; }
+    DWORD fl = GetFullPathNameA(dllArg, sizeof dll, dll, NULL);
+    if (!fl || fl >= sizeof dll) { printf("bad dll path\n"); return 2; }
 
     DWORD pid = pidArg;
     if (pid) { printf("using pid %lu (skipping process enumeration)\n", (unsigned long)pid); }
-    int waited = 0;
+    DWORD t0 = GetTickCount();
     while (!pid) {
         pid = find_pid(exe);
         if (pid) break;
-        if (!wait || waited >= timeout) { printf("%s not found\n", exe); return 3; }
+        if (!wait || (timeout > 0 && (GetTickCount() - t0) >= (DWORD)timeout * 1000u)) { printf("%s not found\n", exe); return 3; }
         Sleep(500);
-        waited++;
     }
 
     int bits = target_is_32(pid);
@@ -100,7 +103,7 @@ int main(int argc, char **argv) {
     if (bits == 0) { printf("architecture mismatch: 32-bit loader, 64-bit target\n"); return 7; }
 #endif
 
-    printf("target %s pid=%lu (%s)\n", exe, pid, bits == 1 ? "32-bit" : "64-bit");
+    printf("target %s pid=%lu (%s)\n", exe ? exe : "(pid)", pid, bits == 1 ? "32-bit" : (bits == 0 ? "64-bit" : "unknown"));
 
     HANDLE p = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
                            PROCESS_VM_WRITE | PROCESS_VM_READ, FALSE, pid);
@@ -109,12 +112,34 @@ int main(int argc, char **argv) {
     size_t n = strlen(dll) + 1;
     void *mem = VirtualAllocEx(p, NULL, n, MEM_COMMIT, PAGE_READWRITE);
     if (!mem) { printf("VirtualAllocEx failed: %lu\n", GetLastError()); CloseHandle(p); return 5; }
-    WriteProcessMemory(p, mem, dll, n, NULL);
+    if (!WriteProcessMemory(p, mem, dll, n, NULL)) {
+        printf("WriteProcessMemory failed: %lu\n", GetLastError());
+        VirtualFreeEx(p, mem, 0, MEM_RELEASE);
+        CloseHandle(p);
+        return 5;
+    }
 
     FARPROC ll = GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryA");
+    if (!ll) {
+        printf("LoadLibraryA not found: %lu\n", GetLastError());
+        VirtualFreeEx(p, mem, 0, MEM_RELEASE);
+        CloseHandle(p);
+        return 6;
+    }
     HANDLE t = CreateRemoteThread(p, NULL, 0, (LPTHREAD_START_ROUTINE)ll, mem, 0, NULL);
-    if (!t) { printf("CreateRemoteThread failed: %lu\n", GetLastError()); return 6; }
-    WaitForSingleObject(t, 15000);
+    if (!t) {
+        printf("CreateRemoteThread failed: %lu\n", GetLastError());
+        VirtualFreeEx(p, mem, 0, MEM_RELEASE);
+        CloseHandle(p);
+        return 6;
+    }
+    DWORD w = WaitForSingleObject(t, 15000);
+    if (w != WAIT_OBJECT_0) {
+        printf("WaitForSingleObject timed out/failed (%lu)\n", (unsigned long)w);
+        CloseHandle(t);
+        CloseHandle(p);
+        return 1;
+    }
     DWORD mod = 0;
     GetExitCodeThread(t, &mod);
     CloseHandle(t);
