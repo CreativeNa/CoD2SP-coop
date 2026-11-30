@@ -65,45 +65,47 @@ dstB = (B, 27201)
 o = size(); send_from("127.0.0.1", b"anim 3"); time.sleep(0.8); t = tail_from(o)
 check("F12 a test command is refused without coop_testmode.txt", "ignored a test command" in t and "anim command" not in t, t.strip()[-90:])
 open(testfile, "w").write("test\n")
-o = size(); send_from("127.0.0.1", b"anim 3"); time.sleep(0.8); t = tail_from(o)
-check("F12 the same command works with coop_testmode.txt", "anim command 3" in t, t.strip()[-90:])
+try:
+    o = size(); send_from("127.0.0.1", b"anim 3"); time.sleep(0.8); t = tail_from(o)
+    check("F12 the same command works with coop_testmode.txt", "anim command 3" in t, t.strip()[-90:])
 
-# ---- F4 + F1: guest A claims the slot; its first packet carries a line feed and a token
-TA = 4000000000123456789
-o = size()
-send_from("127.0.0.1", b"0 0 0 0 1 1 0 0 18 0 100\nFORGED line " + (" T%d" % TA).encode())
-time.sleep(1.0)
-t = tail_from(o)
-check("F1 the first guest is learned", "peer learned: 127.0.0.1" in t, t.strip()[:100])
-check("F4 a line feed in a packet does not make a second log line", not re.search(r"(?m)^FORGED", t) and "pkt 1: " in t, "")
-check("F1 the token is not written to the log", str(TA) not in t and re.search(r"T\*+", t) is not None, "")
+    # ---- F4 + F1: guest A claims the slot; its first packet carries a line feed and a token
+    TA = 4000000000123456789
+    o = size()
+    send_from("127.0.0.1", b"0 0 0 0 1 1 0 0 18 0 100\nFORGED line " + (" T%d" % TA).encode())
+    time.sleep(1.0)
+    t = tail_from(o)
+    check("F1 the first guest is learned", "peer learned: 127.0.0.1" in t, t.strip()[:100])
+    check("F4 a line feed in a packet does not make a second log line", not re.search(r"(?m)^FORGED", t) and "pkt 1: " in t, "")
+    check("F1 the token is not written to the log", str(TA) not in t and re.search(r"T\*+", t) is not None, "")
 
-# ---- F1: the slot cannot be taken while the guest is silent (> 5 s) by another address
-time.sleep(6.5)
-o = size(); send_from(B, b"0 0 0 0 2 2 0 0 18 0 100", dstB); time.sleep(0.8); t = tail_from(o)
-check("F1 another address WITHOUT a token does not get the slot", "peer switched" not in t and "ignored a packet" in t, t.strip()[-100:])
-o = size(); send_from(B, b"0 0 0 0 3 3 0 0 18 0 100 T12345", dstB); time.sleep(0.8); t = tail_from(o)
-check("F1 another address with a WRONG token does not get the slot", "peer switched" not in t, t.strip()[-100:])   # (the log says "ignored a packet" once per 30 s per address)
-o = size(); send_from(B, b"H 1 T777", dstB); time.sleep(0.8); t = tail_from(o)
-check("F1 a hello with a wrong token does not get the slot", "peer switched" not in t and "peer learned" not in t, t.strip()[-100:])
-o = size(); send_from(B, (b"0 0 0 0 4 4 0 0 18 0 100 T%d" % TA), dstB); time.sleep(0.8); t = tail_from(o)
-check("F1 the same guest from a new address WITH its token is accepted", "peer switched" in t, t.strip()[-100:])
+    # ---- F1: the slot cannot be taken while the guest is silent (> 5 s) by another address
+    time.sleep(6.5)
+    o = size(); send_from(B, b"0 0 0 0 2 2 0 0 18 0 100", dstB); time.sleep(0.8); t = tail_from(o)
+    check("F1 another address WITHOUT a token does not get the slot", "peer switched" not in t and "ignored a packet" in t, t.strip()[-100:])
+    o = size(); send_from(B, b"0 0 0 0 3 3 0 0 18 0 100 T12345", dstB); time.sleep(0.8); t = tail_from(o)
+    check("F1 another address with a WRONG token does not get the slot", "peer switched" not in t, t.strip()[-100:])   # (the log says "ignored a packet" once per 30 s per address)
+    o = size(); send_from(B, b"H 1 T777", dstB); time.sleep(0.8); t = tail_from(o)
+    check("F1 a hello with a wrong token does not get the slot", "peer switched" not in t and "peer learned" not in t, t.strip()[-100:])
+    o = size(); send_from(B, (b"0 0 0 0 4 4 0 0 18 0 100 T%d" % TA), dstB); time.sleep(0.8); t = tail_from(o)
+    check("F1 the same guest from a new address WITH its token is accepted", "peer switched" in t, t.strip()[-100:])
 
-# ---- F13 + F3: checkpoints (sent from this PC; accepted from loopback only with coop_testmode.txt). Only refusals are tested.
-def send_ckpt(name, payload):
-    s = socket.create_connection(("127.0.0.1", 27203), timeout=5)
-    s.sendall(("COOPSAVE %s %d\n" % (name, len(payload))).encode() + payload)
-    time.sleep(0.8)
-    s.close()
+    # ---- F13 + F3: checkpoints (sent from this PC; accepted from loopback only with coop_testmode.txt). Only refusals are tested.
+    def send_ckpt(name, payload):
+        s = socket.create_connection(("127.0.0.1", 27203), timeout=5)
+        s.sendall(("COOPSAVE %s %d\n" % (name, len(payload))).encode() + payload)
+        time.sleep(0.8)
+        s.close()
 
 
-o = size(); send_ckpt("CON", os.urandom(1200000)); t = tail_from(o)
-check("F13 a Windows device name is refused", "is a Windows device name" in t, t.strip()[-100:])
-o = size(); send_ckpt("moscow-9", os.urandom(1500000)); t = tail_from(o)
-check("F3 random bytes are not a saved game", "does not look like a saved game" in t, t.strip()[-100:])
-o = size(); send_ckpt("moscow-9", b"\x99\x00\x00\x00" + os.urandom(1500000)); t = tail_from(o)
-check("F3 a wrong header is refused", "does not look like a saved game" in t, t.strip()[-100:])
-
-os.remove(testfile)
+    o = size(); send_ckpt("CON", os.urandom(1200000)); t = tail_from(o)
+    check("F13 a Windows device name is refused", "is a Windows device name" in t, t.strip()[-100:])
+    o = size(); send_ckpt("moscow-9", os.urandom(1500000)); t = tail_from(o)
+    check("F3 random bytes are not a saved game", "does not look like a saved game" in t, t.strip()[-100:])
+    o = size(); send_ckpt("moscow-9", b"\x99\x00\x00\x00" + os.urandom(1500000)); t = tail_from(o)
+    check("F3 a wrong header is refused", "does not look like a saved game" in t, t.strip()[-100:])
+finally:
+    if os.path.exists(testfile):
+        os.remove(testfile)
 print("\nRESULT:", "all checks passed" if not fails else "%d FAILED" % fails)
 sys.exit(1 if fails else 0)

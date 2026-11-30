@@ -1230,6 +1230,8 @@ coop_chan_publish()
         wait 0.1;
     level.coop_evc = 0;
     level.coop_evt = 0;
+    if (!isdefined(level.coop_went))
+        level.coop_went = [];
     r = coop_ping(7777);
     thread coop_enemy_watch();
     thread coop_world_recv();
@@ -1400,10 +1402,27 @@ coop_chan_publish()
         if (coop_player_link() > 0)
             st = 4;
         // F8 (the bridge): go to the partner, 60 units beside him; alive and on foot only
-        if (coop_pop_teleport() && !dead)
+        if (coop_pop_teleport() && !dead && coop_peer_seq() > 0 && st != 4 && (!isdefined(level.coop_mgon) || !level.coop_mgon))
         {
             tpv = coop_peer_state();
-            level.player setorigin((tpv[0] + 60, tpv[1], tpv[2] + 8));
+            tp_dst = (tpv[0], tpv[1], tpv[2] + 8);
+            tp_eye = (tpv[0], tpv[1], tpv[2] + 40);
+            tp_offs = [];
+            tp_offs[0] = (60, 0, 8);
+            tp_offs[1] = (-60, 0, 8);
+            tp_offs[2] = (0, 60, 8);
+            tp_offs[3] = (0, -60, 8);
+            for (ti = 0; ti < tp_offs.size; ti++)
+            {
+                cand = (tpv[0] + tp_offs[ti][0], tpv[1] + tp_offs[ti][1], tpv[2] + tp_offs[ti][2]);
+                tr = bullettrace(tp_eye, (cand[0], cand[1], cand[2] + 32), false, level.player);
+                if (tr["fraction"] >= 0.99)
+                {
+                    tp_dst = cand;
+                    break;
+                }
+            }
+            level.player setorigin(tp_dst);
         }
         hp = level.player.health;
         if (!isdefined(hp))
@@ -1907,9 +1926,9 @@ coop_pose_move()
                         else
                             sen = (spos[0] - sfw[0] * 80, spos[1] - sfw[1] * 80, spos[2] - sfw[2] * 80);
                     }
-                    swpn = level.coop_weps[swid - 1];
-                    if (swid > 27)
-                        swpn = "bren";
+                    swpn = "bren";
+                    if (swid > 0 && swid <= level.coop_weps.size && swid <= 27)
+                        swpn = level.coop_weps[swid - 1];
                     for (k = 0; k < nsh && k < 6 && !nofire; k++)
                     {
                         magicbullet(swpn, sst, sen);
@@ -1943,7 +1962,7 @@ coop_pose_move()
                 else
                     self setflaggedanimknobrestart("coop_pose", %stand_shoot_straight, 1, 0.05, 1);
                 t = 160;
-                if (swid > 0)
+                if (swid > 0 && swid <= level.coop_weps.size)
                 {
                     swn = level.coop_weps[swid - 1];
                     sfx = level.coop_fx_rifle;
@@ -2031,13 +2050,13 @@ coop_pose_move()
             if (ty == 4) reloadfree = busyuntil;   // the reload clip plays until then: a key press must not restart it
             cur = -1;
         }
+        level.coop_puppet_origin = self.origin;
         if (gettime() < busyuntil)
         {
             wait 0.05;
             continue;
         }
         o = self.origin;
-        level.coop_puppet_origin = o;
         d = distance((o[0], o[1], 0), (last[0], last[1], 0));
         last = o;
         st = coop_peer_stance();
@@ -2705,6 +2724,7 @@ coop_trig_num(v)
 
 coop_trigger_one(trig, key, dbg, mir, cn, nm)
 {
+    trig endon("death");
     for (;;)
     {
         trig waittill("trigger", who);
@@ -2714,6 +2734,8 @@ coop_trigger_one(trig, key, dbg, mir, cn, nm)
         echo = 0;
         if (isdefined(trig.coop_rt) && gettime() - trig.coop_rt < 1500)
             echo = 1;
+        if (!isme && !echo)
+            continue;
         // only the FIRST firing of a trigger is mirrored: zone checks that fire every second (indoors / outdoors) stay local, scene starts happen once.
         // (the stock script may delete the trigger right after it fires: nothing below reads a field of the trigger except the one we set first)
         first = 1;
@@ -3187,7 +3209,7 @@ coop_world_apply(w)
     if (!coop_world_on())
         return;
     e = undefined;
-    if (isdefined(level.coop_went[w]))
+    if (isdefined(level.coop_went) && isdefined(level.coop_went[w]))
         e = level.coop_went[w];
     if (isdefined(e))
     {
@@ -3218,7 +3240,7 @@ coop_world_state_apply(w, hp)
     if (!coop_world_on() || !coop_world_hp_on() || !coop_is_guest())
         return;
     e = undefined;
-    if (isdefined(level.coop_went[w]))
+    if (isdefined(level.coop_went) && isdefined(level.coop_went[w]))
         e = level.coop_went[w];
     if (!isdefined(e) || !isalive(e))
         return;
@@ -3247,7 +3269,7 @@ coop_world_hit_apply(w, dmg)
     if (dmg <= 0 || dmg > 1000)
         return;
     e = undefined;
-    if (isdefined(level.coop_went[w]))
+    if (isdefined(level.coop_went) && isdefined(level.coop_went[w]))
         e = level.coop_went[w];
     if (!isdefined(e) || !isalive(e))
         return;
@@ -3343,7 +3365,7 @@ coop_world_pos_apply(w, org, yaw)
     if (!coop_world_on() || !coop_world_pos_on() || !coop_is_guest())
         return;
     e = undefined;
-    if (isdefined(level.coop_went[w]))
+    if (isdefined(level.coop_went) && isdefined(level.coop_went[w]))
         e = level.coop_went[w];
     if (!isdefined(e) && coop_world_pos_on() && coop_is_guest())
     {
@@ -3518,7 +3540,7 @@ coop_probe_scan()
                 }
             }
         }
-        if (alive_done >= 12 && dead_done >= 2)
+        if (alive_done >= 4 && dead_done >= 2)
             return;
     }
 }
@@ -3954,6 +3976,10 @@ coop_enemy_watch()
         if (won && coop_world_pos_on() && !coop_is_guest())
         {
             sent = 0;
+            has_peer = (coop_peer_seq() > 0);
+            peer_org = (0, 0, 0);
+            if (has_peer)
+                peer_org = coop_peer_state();
             for (i = 0; i < ents.size && sent < 40; i++)
             {
                 e = ents[i];
@@ -3961,7 +3987,9 @@ coop_enemy_watch()
                 if (w == "" || !isdefined(e) || !isalive(e) || !isdefined(e.origin))
                     continue;
                 org = e.origin;
-                if (distance(org, level.player.origin) > 2500)
+                near_host = (distance(org, level.player.origin) <= 2500);
+                near_peer = (has_peer && distance(org, peer_org) <= 2500);
+                if (!near_host && !near_peer)
                     continue;
                 yaw = 0;
                 if (isdefined(e.angles))
@@ -3977,6 +4005,10 @@ coop_enemy_watch()
                         dy = pyaw - yaw;
                     else
                         dy = yaw - pyaw;
+                    while (dy >= 360)
+                        dy = dy - 360;
+                    if (dy > 180)
+                        dy = 360 - dy;
                     if (distance(e.coop_psent, org) < 12 && dy < 15 && gettime() - int(e.coop_ptime) < 2000)
                         continue;
                 }
@@ -3991,16 +4023,24 @@ coop_enemy_watch()
         // them into its own (frozen) copy. Only actors this PC knows a world id for; the bridge skips unchanged words itself.
         if (won && coop_world_anim_on() && !coop_is_guest())
         {
-            for (i = 0; i < ents.size && i < 40; i++)
+            asent = 0;
+            has_peer = (coop_peer_seq() > 0);
+            peer_org = (0, 0, 0);
+            if (has_peer)
+                peer_org = coop_peer_state();
+            for (i = 0; i < ents.size && asent < 40; i++)
             {
                 e = ents[i];
                 w = wids[i];
                 if (w == "" || !isdefined(e) || !isalive(e))
                     continue;
-                // the position channel's radius: do not spend bandwidth on actors the host cannot see
-                if (!isdefined(e.origin) || distance(e.origin, level.player.origin) > 2500)
+                // the position channel's radius: do not spend bandwidth on actors neither player can see
+                if (!isdefined(e.origin))
+                    continue;
+                if (distance(e.origin, level.player.origin) > 2500 && (!has_peer || distance(e.origin, peer_org) > 2500))
                     continue;
                 coop_anim_send(w);
+                asent = asent + 1;
             }
         }
         // Stage 5, enemy fire (host): report the damage its enemies deal to the guest's player. Range and a clear line of sight
@@ -4133,7 +4173,7 @@ coop_kill_recv()
 # heartbeat: the bridge sends a packet every 40 ms even when the peer stands still, so coop_peer_seq() not changing for 5 s means the link is
 # gone: the puppet is hidden (reversible, no respawn) and shown again when packets return
 $net7Body = $net7Body -replace '(?m)^(\s*)(lastx = rx;)(\r?\n\s*lasty = ry;\r?\n\s*still = 0;\r?\n\s*i = 0;)', "`$1lastsq = coop_peer_seq();`n`$1quiet = 0;`n`$1hidden = 0;`n`$1`$2`$3"
-$net7Body = $net7Body -replace '(?m)^(\s*)ry = pv\[1\];(\r?\n\s*\r?\n\s*if \(rx != lastx)', "`$1ry = pv[1];`n`$1sq = coop_peer_seq();`n`$1if (sq != lastsq)`n`$1{`n`$1    lastsq = sq;`n`$1    quiet = 0;`n`$1    if (hidden)`n`$1    {`n`$1        puppet show();`n`$1        hidden = 0;`n`$1        iprintln(`"COOPN peer is back`");`n`$1    }`n`$1}`n`$1else`n`$1{`n`$1    quiet = quiet + 1;`n`$1    if (quiet == 100 && !hidden)`n`$1    {`n`$1        puppet hide();`n`$1        hidden = 1;`n`$1        iprintln(`"COOPN peer lost`");`n`$1    }`n`$1}`$2"
+$net7Body = $net7Body -replace '(?m)^(\s*)ry = pv\[1\];(\r?\n\s*\r?\n\s*if \(rx != lastx)', "`$1ry = pv[1];`n`$1sq = coop_peer_seq();`n`$1if (sq != lastsq)`n`$1{`n`$1    lastsq = sq;`n`$1    quiet = 0;`n`$1    if (hidden)`n`$1    {`n`$1        if (isdefined(puppet.coop_p2) && puppet.coop_p2 != 0 && isdefined(puppet.coop_b))`n`$1            puppet.coop_b show();`n`$1        else`n`$1            puppet show();`n`$1        hidden = 0;`n`$1        iprintln(`"COOPN peer is back`");`n`$1    }`n`$1}`n`$1else`n`$1{`n`$1    quiet = quiet + 1;`n`$1    if (quiet == 100 && !hidden)`n`$1    {`n`$1        puppet hide();`n`$1        if (isdefined(puppet.coop_b))`n`$1            puppet.coop_b hide();`n`$1        hidden = 1;`n`$1        iprintln(`"COOPN peer lost`");`n`$1    }`n`$1}`$2"
 
 $net7Body = $net7Body -replace 'lastsq = coop_peer_seq\(\);', "lastsq = coop_peer_seq();`n    lastst = 0;"
 $net7Body = $net7Body -replace 'if \(rx != lastx \|\| ry != lasty\)', "pst = coop_peer_stance();`n        go = 0;`n        if (rx != lastx || ry != lasty || pst >= 3 || lastst >= 3)`n            go = 1;`n        lastst = pst;`n        if (go)"
@@ -4426,5 +4466,7 @@ Write-Host "sha256:  $sha"
 Write-Host "game:    $((Get-FileHash (Join-Path $GameDir 'CoD2SP_s.exe') -Algorithm SHA256).Hash)"
 
 # steam_appid.txt lets the CEG wrapper accept a start outside the Steam client.
-Set-Content -Path (Join-Path $TestDir 'steam_appid.txt') -Value '2630' -Encoding ASCII
-Write-Host "steam_appid.txt written"
+if (-not $Install) {
+    Set-Content -Path (Join-Path $TestDir 'steam_appid.txt') -Value '2630' -Encoding ASCII
+    Write-Host "steam_appid.txt written"
+}

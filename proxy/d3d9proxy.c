@@ -167,16 +167,25 @@ static void WriteModules(HANDLE f) {
         Out(f, "  %-28s 0x%08X  0x%X\r\n", me.szModule, (DWORD)(ULONG_PTR)me.modBaseAddr, me.modBaseSize);
     CloseHandle(snap);
 }
-// words: a copy of the stack taken at `esp` (n DWORDs); the EBP chain and the scan both read only validated memory
-static void WriteStack(HANDLE f, DWORD ebp, DWORD esp, const DWORD* words, int n) {
+static int CaptureEbp(DWORD ebp, DWORD* rets, int maxRets) {
+    int count = 0;
+    DWORD cur = ebp;
+    __try {
+        for (; count < maxRets && cur && !(cur & 3) && Readable(cur, 8); count++) {
+            DWORD next = *(DWORD*)(ULONG_PTR)cur;
+            rets[count] = *(DWORD*)(ULONG_PTR)(cur + 4);
+            if (next <= cur) { count++; break; }
+            cur = next;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return count;
+}
+// words: a copy of the stack taken at `esp` (n DWORDs); ebpRets: pre-captured EBP return addresses
+static void WriteStack(HANDLE f, const DWORD* ebpRets, int ebpN, const DWORD* words, int n) {
     char w[160];
     Out(f, "\r\nEBP chain (frames of code compiled with frame pointers):\r\n");
-    DWORD cur = ebp;
-    for (int i = 0; i < 24 && cur && !(cur & 3) && Readable(cur, 8); i++) {
-        DWORD next = *(DWORD*)(ULONG_PTR)cur, ret = *(DWORD*)(ULONG_PTR)(cur + 4);
-        Where(ret, w, sizeof w); Out(f, "  #%d  %s\r\n", i, w);
-        if (next <= cur) break;
-        cur = next;
+    for (int i = 0; i < ebpN; i++) {
+        Where(ebpRets[i], w, sizeof w); Out(f, "  #%d  %s\r\n", i, w);
     }
     Out(f, "\r\nStack scan (words at ESP that point into executable code; the nearest are the likeliest callers):\r\n");
     int shown = 0;
@@ -201,7 +210,8 @@ static const char* ExcName(DWORD c) {
 }
 
 static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
-    if (!InterlockedExchange(&g_inCrash, 1) && ep && ep->ExceptionRecord && ep->ContextRecord) {
+    if (InterlockedExchange(&g_inCrash, 1)) return EXCEPTION_CONTINUE_SEARCH;
+    if (ep && ep->ExceptionRecord && ep->ContextRecord) {
         EXCEPTION_RECORD* er = ep->ExceptionRecord; CONTEXT* c = ep->ContextRecord;
         HANDLE f = ReportOpen("crash");
         if (f != INVALID_HANDLE_VALUE) {
@@ -214,9 +224,10 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
 #ifdef _M_IX86
             Out(f, "\r\nRegisters: EIP=%08X ESP=%08X EBP=%08X EFLAGS=%08X\r\n", c->Eip, c->Esp, c->Ebp, c->EFlags);
             Out(f, "           EAX=%08X EBX=%08X ECX=%08X EDX=%08X ESI=%08X EDI=%08X\r\n", c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi);
-            DWORD words[96]; int n = 0;
+            DWORD words[96], ebpRets[24]; int n = 0, ebpN = 0;
             __try { for (; n < 96; n++) words[n] = ((DWORD*)(ULONG_PTR)c->Esp)[n]; } __except (EXCEPTION_EXECUTE_HANDLER) {}
-            WriteStack(f, c->Ebp, c->Esp, words, n);
+            ebpN = CaptureEbp(c->Ebp, ebpRets, 24);
+            WriteStack(f, ebpRets, ebpN, words, n);
 #endif
             WriteModules(f);
             CloseHandle(f);
@@ -368,14 +379,14 @@ static void InstallScriptHooks(void) {
     static const unsigned char entryM[16] = { 0x56,0xC7,0x07,0x00,0x00,0x00,0x00,0xE8,0x34,0x82,0x04,0x00,0x83,0xC4,0x04,0x85 };
     if ((DWORD)(ULONG_PTR)GetModuleHandleA(NULL) != 0x00400000u) { PLog("script hooks: the game exe is not at its preferred base, not patched"); return; }
     /* both or none: a half-patched compiler would be worse than none */
-    int f = Readable(ADDR_SITE_FUNC, 16) && !memcmp((void*)(ULONG_PTR)ADDR_SITE_FUNC, siteF, 16) && !memcmp((void*)(ULONG_PTR)ADDR_LOOKUP_FUNC, entryF, 16);
-    int m = Readable(ADDR_SITE_METH, 16) && !memcmp((void*)(ULONG_PTR)ADDR_SITE_METH, siteM, 16) && !memcmp((void*)(ULONG_PTR)ADDR_LOOKUP_METH, entryM, 16);
+    int f = Readable(ADDR_SITE_FUNC, 16) && Readable(ADDR_LOOKUP_FUNC, 16) && !memcmp((void*)(ULONG_PTR)ADDR_SITE_FUNC, siteF, 16) && !memcmp((void*)(ULONG_PTR)ADDR_LOOKUP_FUNC, entryF, 16);
+    int m = Readable(ADDR_SITE_METH, 16) && Readable(ADDR_LOOKUP_METH, 16) && !memcmp((void*)(ULONG_PTR)ADDR_SITE_METH, siteM, 16) && !memcmp((void*)(ULONG_PTR)ADDR_LOOKUP_METH, entryM, 16);
     if (!f || !m) { PLog("script hooks: the expected original bytes are not there (function site %s, method site %s): nothing patched", f ? "ok" : "DIFFERENT", m ? "ok" : "DIFFERENT"); return; }
     if (!PatchCallSite(ADDR_SITE_FUNC, siteF, entryF, ADDR_LOOKUP_FUNC, (DWORD)(ULONG_PTR)HookFunctionLookup, "function")) return;
     if (!PatchCallSite(ADDR_SITE_METH, siteM, entryM, ADDR_LOOKUP_METH, (DWORD)(ULONG_PTR)HookMethodLookup, "method")) {
         /* the function site is already patched; it is harmless on its own (it only adds our names), so say so and go on */
         PLog("script hooks: the method site was not patched; function built-ins still work");
-        g_api.hooksInstalled = 1; g_hooksOk = 1;
+        g_api.hooksInstalled = 0; g_hooksOk = 0;
         return;
     }
     g_api.hooksInstalled = 1; g_hooksOk = 1;
@@ -412,7 +423,7 @@ static void HangWatch(HWND* hwnd, DWORD* since, int* reported) {
     *reported = 1;
     DWORD tid = GetWindowThreadProcessId(*hwnd, NULL);
     HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
-    CONTEXT c; DWORD words[96]; int n = 0, haveCtx = 0;
+    CONTEXT c; DWORD words[96], ebpRets[24]; int n = 0, ebpN = 0, haveCtx = 0;
     memset(&c, 0, sizeof c);
     if (th) {
         if (SuspendThread(th) != (DWORD)-1) {
@@ -421,6 +432,7 @@ static void HangWatch(HWND* hwnd, DWORD* since, int* reported) {
                 haveCtx = 1;
 #ifdef _M_IX86
                 __try { for (; n < 96; n++) words[n] = ((DWORD*)(ULONG_PTR)c.Esp)[n]; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                ebpN = CaptureEbp(c.Ebp, ebpRets, 24);
 #endif
             }
             ResumeThread(th);
@@ -436,7 +448,7 @@ static void HangWatch(HWND* hwnd, DWORD* since, int* reported) {
         char w[160]; Where(c.Eip, w, sizeof w);
         Out(f, "\r\nUI thread (id %u) stopped at %s\r\n", tid, w);
         Out(f, "Registers: EIP=%08X ESP=%08X EBP=%08X\r\n", c.Eip, c.Esp, c.Ebp);
-        WriteStack(f, c.Ebp, c.Esp, words, n);
+        WriteStack(f, ebpRets, ebpN, words, n);
     } else Out(f, "\r\n(the registers of the UI thread could not be read)\r\n");
 #endif
     WriteModules(f);

@@ -234,6 +234,17 @@ static int find_game(char* out, size_t cap) {
                 char lib[MAX_PATH]; size_t n = (size_t)(q2 - q1 - 1); if (n >= sizeof lib) continue;
                 memcpy(lib, q1 + 1, n); lib[n] = 0;
                 char* w = lib; for (char* r = lib; *r; r++) { if (r[0] == '\\' && r[1] == '\\') r++; *w++ = *r; } *w = 0;
+                {
+                    wchar_t wlib[MAX_PATH];
+                    int wn = MultiByteToWideChar(CP_UTF8, 0, lib, -1, wlib, MAX_PATH);
+                    if (wn > 0) {
+                        char acp[MAX_PATH];
+                        if (WideCharToMultiByte(CP_ACP, 0, wlib, -1, acp, sizeof acp, NULL, NULL) > 0) {
+                            strncpy(lib, acp, sizeof lib - 1);
+                            lib[sizeof lib - 1] = 0;
+                        }
+                    }
+                }
                 join(cand, sizeof cand, lib, "steamapps\\common\\Call of Duty 2");
                 if (try_game(cand, out, cap)) { fclose(f); return 1; }
             }
@@ -560,6 +571,13 @@ static int cmd_install(Opt* o) {
     if (!dir_exists(main_)) { printf("  no main folder in %s\n", o->game); return 1; }
     join(iwd, sizeof iwd, main_, "zz_coop.iwd");
     { DWORD pidsG[4]; if (find_game_pids(o->game, pidsG, 4)) { printf("  the game is running: close it first (it keeps the archive open).\n"); return 1; } }
+    char d3[MAX_PATH], br[MAX_PATH];
+    join(d3, sizeof d3, o->game, "d3d9.dll"); join(br, sizeof br, o->game, "cod2net5.dll");
+    if (!o->noAutoload && file_exists(d3) && !is_our_proxy(d3)) {
+        printf("  A different d3d9.dll is already in the game folder (ReShade or similar). It was NOT touched, so the in-game\n"
+               "  CO-OP menu cannot connect. Use 'host' / 'join' from this program (with --no-autoload) instead, or move that d3d9.dll away first.\n");
+        return 1;
+    }
     /* the version file goes first: the menu builder reads it for the version line (a first install used to print "dev") */
     char vfile[MAX_PATH]; join(vfile, sizeof vfile, o->game, "coop_mod_version.txt"); write_file(vfile, VERSION, strlen(VERSION));
     if (!build_mod_iwd(o->game, iwd)) {
@@ -577,20 +595,15 @@ static int cmd_install(Opt* o) {
     }
 
     if (o->noAutoload) {
+        if (file_exists(d3) && is_our_proxy(d3)) DeleteFileA(d3);
+        if (file_exists(br)) DeleteFileA(br);
         printf("  Next: start the game through Steam, start a NEW mission, then run 'host' or 'join'.\n");
         return 0;
     }
     // autoload: the bridge DLL plus a d3d9.dll proxy that loads it when the game starts, so the in-game CO-OP menu can work
-    char d3[MAX_PATH], br[MAX_PATH];
-    join(d3, sizeof d3, o->game, "d3d9.dll"); join(br, sizeof br, o->game, "cod2net5.dll");
-    if (file_exists(d3) && !is_our_proxy(d3)) {
-        printf("  A different d3d9.dll is already in the game folder (ReShade or similar). It was NOT touched, so the in-game\n"
-               "  CO-OP menu cannot connect. Use 'host' / 'join' from this program instead, or move that d3d9.dll away first.\n");
-        return 1;
-    }
     // bridge first, proxy last: the proxy is what loads the bridge
     if (!write_file(br, g_dll, g_dll_len)) { printf("  could not write cod2net5.dll (windows error %lu): close the game first.\n", GetLastError()); return 1; }
-    if (!write_file(d3, g_d3d9, g_d3d9_len)) { printf("  could not write d3d9.dll (windows error %lu): close the game first.\n", GetLastError()); return 1; }
+    if (!write_file(d3, g_d3d9, g_d3d9_len)) { DeleteFileA(br); printf("  could not write d3d9.dll (windows error %lu): close the game first.\n", GetLastError()); return 1; }
     // settings left by an earlier host / join / connect run belong to the other way of driving the bridge
     { static const char* stale[] = { "coop_port.txt", "coop_peer.txt", NULL };
       for (int i = 0; stale[i]; i++) { char sp[MAX_PATH]; join(sp, sizeof sp, o->game, stale[i]); if (file_exists(sp) && DeleteFileA(sp)) printf("  removed leftover %s\n", stale[i]); } }
@@ -702,9 +715,11 @@ static int cmd_connect(Opt* o) {
         show_new_log(logp, &off, o->verbose, &bindFail);
         if (bindFail) {
             printf("  The port %d is still held by an earlier bridge in this game process. Restart the game, or use --port with a new number on both PCs.\n", o->port);
+            SetConsoleCtrlHandler(OnCtrl, FALSE);
             return 1;
         }
     }
+    SetConsoleCtrlHandler(OnCtrl, FALSE);
     return 0;
 }
 
@@ -724,17 +739,19 @@ static int cmd_host(Opt* o) {
 static int tcp_send_file(const char* host, int port, const char* path, const char* name) {
     size_t n = 0; unsigned char* data = read_file(path, &n);
     if (!data) { printf("  cannot read %s\n", path); return 0; }
-    WSADATA w; WSAStartup(MAKEWORD(2, 2), &w);
+    WSADATA w;
+    if (WSAStartup(MAKEWORD(2, 2), &w) != 0) { free(data); return 0; }
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    int ok = 0;
+    if (s == INVALID_SOCKET) { printf("  socket failed\n"); goto done; }
     struct sockaddr_in a; memset(&a, 0, sizeof a);
     a.sin_family = AF_INET; a.sin_port = htons((u_short)port); a.sin_addr.s_addr = inet_addr(host);
-    int ok = 0;
     DWORD to = 8000; setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (char*)&to, sizeof to); setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&to, sizeof to);
     if (a.sin_addr.s_addr == INADDR_NONE) { printf("  bad address '%s'\n", host); goto done; }
     if (connect(s, (struct sockaddr*)&a, sizeof a) != 0) { printf("  cannot connect to %s:%d (is tools\\log_collector.py running there, firewall open?)\n", host, port); goto done; }
     {
         char head[200]; int hl = _snprintf(head, sizeof head - 1, "CODLOG1\n%s\n%lu\n", name, (unsigned long)n);
-        send(s, head, hl, 0);
+        if (hl <= 0 || hl >= (int)sizeof head || send(s, head, hl, 0) != hl) { printf("  upload header FAILED\n"); goto done; }
         size_t sent = 0;
         while (sent < n) { int r = send(s, (const char*)data + sent, (int)((n - sent) > 65536 ? 65536 : (n - sent)), 0); if (r <= 0) break; sent += (size_t)r; }
         char rep[16] = ""; recv(s, rep, sizeof rep - 1, 0);
@@ -742,7 +759,9 @@ static int tcp_send_file(const char* host, int port, const char* path, const cha
         printf("  upload %s (%lu bytes)\n", ok ? "done" : "FAILED", (unsigned long)n);
     }
 done:
-    closesocket(s); free(data); return ok;
+    if (s != INVALID_SOCKET) closesocket(s);
+    WSACleanup();
+    free(data); return ok;
 }
 
 // audit F8: a path as a single-quoted PowerShell string: every ' is doubled, so a folder name with an apostrophe cannot end the string
@@ -767,7 +786,7 @@ static int cmd_logs(Opt* o) {
     // the coop_* settings and version files, and every crash/hang report. Everything is staged in one
     // temporary folder first, because Compress-Archive cannot append to an existing archive.
     char tmp[MAX_PATH]; DWORD tl = GetTempPathA(sizeof tmp, tmp);
-    if (!tl) strcpy(tmp, ".");
+    if (!tl || tl >= sizeof tmp) strcpy(tmp, ".\\");
     char stage[MAX_PATH];
     _snprintf(stage, sizeof stage, "%scoop2coop-logs-%s", tmp, stamp);
     stage[sizeof stage - 1] = 0;
@@ -930,10 +949,11 @@ int main(int argc, char** argv) {
         switch (c[0]) {
         case '1': cmd_install(&o); break;
         case '2': o.peer[0] = 0; cmd_host(&o); break;
-        case '3': o.host = 0; ask_peer(&o, "The host's"); cmd_connect(&o); break;
+        case '3': o.host = 0; o.peer[0] = 0; ask_peer(&o, "The host's"); cmd_connect(&o); break;
         case '4': {
-            char s[96] = ""; ask("Upload to the host too? host IP (empty = only save the zip)", o.peer, s, sizeof s);
-            if (s[0]) strncpy(o.send, s, sizeof o.send - 1);
+            char s[96] = ""; o.send[0] = 0;
+            ask("Upload to the host too? host IP (empty = only save the zip)", o.peer, s, sizeof s);
+            if (s[0]) { strncpy(o.send, s, sizeof o.send - 1); o.send[sizeof o.send - 1] = 0; }
             cmd_logs(&o); break; }
         case '5': cmd_check(&o); break;
         case '6': cmd_uninstall(&o); break;

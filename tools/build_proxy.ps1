@@ -64,9 +64,14 @@ if ($Test) {
     $p = Start-Process -FilePath (Join-Path $t 'CoD2SP_s.exe') -ArgumentList '16' -WorkingDirectory $t -RedirectStandardOutput $outFile -PassThru -WindowStyle Hidden
     Start-Sleep -Seconds 5
     (Get-Item (Join-Path $t 'cod2net5.dll')).LastWriteTime = (Get-Date)     # a changed file time is a changed bridge
-    $null = $p.WaitForExit(40000)
-    $out = Get-Content $outFile -Raw
-    $log = Get-Content (Join-Path $t 'coop5.log') -Raw
+    if (-not $p.WaitForExit(40000)) {
+        try { $p.Kill() } catch {}
+        Write-Host "  FAIL: proxytest-reload timed out"
+        $fails++
+    }
+    $out = if (Test-Path $outFile) { Get-Content $outFile -Raw } else { '' }
+    $logPath = Join-Path $t 'coop5.log'
+    $log = if (Test-Path $logPath) { Get-Content $logPath -Raw } else { '' }
     $starts = ([regex]::Matches($log, '=== cod2net5')).Count
     $okStop = $log -match 'stop requested \(live reload\)' -and $log -match 'bridge .*: stopped'
     $okProxy = $log -match '\[proxy\].*reloading the bridge' -and $log -match '\[proxy\].*bridge reloaded'
@@ -91,7 +96,7 @@ if ($Test) {
     Copy-Item (Join-Path $proxy 'proxytest.exe') (Join-Path $t 'CoD2SP_s.exe')      # no bridge: the reports must not need it
     Write-Host "--- crash report (a deliberate access violation):"
     $p = Start-Process -FilePath (Join-Path $t 'CoD2SP_s.exe') -ArgumentList 'crash' -WorkingDirectory $t -PassThru -WindowStyle Hidden
-    $null = $p.WaitForExit(30000)
+    if (-not $p.WaitForExit(30000)) { try { $p.Kill() } catch {}; Write-Host "  FAIL: proxytest-crash timed out"; $fails++ }
     $rep = Get-ChildItem $t -Filter 'coop_crash_*.txt' | Select-Object -First 1
     if (-not $rep) { Write-Host "  FAIL: no crash report was written"; $fails++ }
     else {
@@ -118,7 +123,7 @@ if ($Test) {
     Copy-Item (Join-Path $proxy 'proxytest.exe') (Join-Path $t 'CoD2SP_s.exe')
     Write-Host "--- hang report (the UI thread stops answering for ~14 s):"
     $p = Start-Process -FilePath (Join-Path $t 'CoD2SP_s.exe') -ArgumentList 'hang' -WorkingDirectory $t -PassThru -WindowStyle Hidden
-    $null = $p.WaitForExit(60000)
+    if (-not $p.WaitForExit(60000)) { try { $p.Kill() } catch {}; Write-Host "  FAIL: proxytest-hang timed out"; $fails++ }
     $reps = @(Get-ChildItem $t -Filter 'coop_hang_*.txt')
     if ($reps.Count -ne 1) { Write-Host "  FAIL: expected exactly one hang report, found $($reps.Count)"; $fails++ }
     else {

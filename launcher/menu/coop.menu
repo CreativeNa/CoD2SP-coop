@@ -715,17 +715,20 @@
 
 		itemDef
 		{
-			name hint1b
-			text "@COOP_HINT1"
-			style 0
-			textscale .24
+			name back_btn
+			text "@COOP_BACK"
+			type ITEM_TYPE_BUTTON
+			style UI_BUTTON_STYLE
+			textscale .34
 			textstyle ITEM_TEXTSTYLE_SHADOWED
-			rect 24 436 300 12
+			rect 24 434 100 20
 			textalign 0
-			textaligny 9
-			decoration
-			forecolor .8 .8 .8 1
+			textalignx 6
+			textaligny 15
+			forecolor 1 1 1 1
 			visible 1
+			mouseEnter { play "mouse_over"; }
+			action { play "mouse_click"; close coop_menu; }
 		}
 	}
 }

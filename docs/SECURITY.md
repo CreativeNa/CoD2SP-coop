@@ -6,7 +6,7 @@
 
 **What the mod does not do.** It downloads nothing and has no update function. It runs no command that the other PC sends. It writes no program or DLL from the network (the only DLL it loads is its own `cod2net5.dll` from the game folder). Names that arrive from the partner (mission, flags, keys) are cut to letters, digits and `_` (`-` and spaces where a name needs them) before use. A world id (`<key>#<n>`, the stage 1 death event) is accepted only when it matches `SecWorldId`: at most 40 characters of letters, digits, `_` and `-`, then `#` and up to five digits — so it cannot carry a line feed, a path or a long string into the log or the script. An id that names no actor on this PC only queues a pending kill (60 s at most) for an actor that may spawn later; it changes nothing else.
 
-**Ports** (UDP 27201 and 27202, TCP 27203; see [TWO_PC_TEST.md](TWO_PC_TEST.md)):
+**Ports** (UDP 27201 and 27202, TCP 27203; see [HOW_TO_PLAY.md](HOW_TO_PLAY.md)):
 
 - Do **not** forward these ports on your router and do not play over the open internet. Use a LAN, or a VPN such as Radmin VPN with a password.
 - The host takes the first PC that contacts it as the guest. On an untrusted network a stranger can take that place before your friend does; start HOST only when your friend is ready to join. The guest with `auto` follows the first host it hears on the network; if the network is not yours, type the host's address.
@@ -22,7 +22,7 @@
 
 **Чего мод не делает.** Он ничего не скачивает и не обновляется сам. Не выполняет команды, присланные другим ПК. Не записывает программы и DLL из сети (единственная DLL, которую он загружает, это его собственная `cod2net5.dll` из папки игры). Имена, пришедшие от партнёра (миссия, флаги, ключи), перед использованием урезаются до букв, цифр и `_` (и `-`, пробела там, где имя его допускает). World id (`<key>#<n>`, событие смерти этапа 1) принимается только если проходит `SecWorldId`: не больше 40 символов из букв, цифр, `_` и `-`, затем `#` и до пяти цифр — поэтому он не может пронести в лог или в скрипт перевод строки, путь или длинную строку. Id, которому на этом ПК не соответствует ни один актор, лишь ставит в очередь отложенное убийство (не дольше 60 с) для актора, который может появиться позже; больше он ничего не меняет.
 
-**Порты** (UDP 27201 и 27202, TCP 27203; см. [TWO_PC_TEST.md](TWO_PC_TEST.md)):
+**Порты** (UDP 27201 и 27202, TCP 27203; см. [HOW_TO_PLAY.md](HOW_TO_PLAY.md)):
 
 - **Не** пробрасывайте эти порты на роутере и не играйте через открытый интернет. Используйте локальную сеть или VPN, например Radmin VPN с паролем.
 - Хост принимает за гостя первый ПК, который к нему обратится. В чужой сети посторонний может занять это место раньше вашего друга: запускайте HOST, когда друг готов подключаться. Гость с `auto` идёт к первому хосту, которого услышал в сети; если сеть не ваша, впишите адрес хоста.

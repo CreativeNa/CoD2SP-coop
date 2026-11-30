@@ -341,8 +341,7 @@ static void LOGF(const char* f, ...) {
     va_list a; va_start(a, f); int need = _vsnprintf(msg, sizeof msg - 1, f, a); va_end(a);
     msg[sizeof msg - 1] = 0;
     if (need < 0 || need >= (int)sizeof msg - 1) {   /* the line was cut: say so instead of losing the tail silently */
-        size_t l = strlen(msg);
-        if (l + 15 < sizeof msg) strcpy(msg + l, "...[truncated]");
+        strcpy(msg + sizeof msg - 15, "...[truncated]");
     }
     SecSanitize(msg);          /* audit F4: a packet can carry a line feed: a log line stays ONE line of plain text */
     SecHideToken(msg);         /* the session token is not written to a log that is sent around */
@@ -618,7 +617,9 @@ static void ApplyMode(int mode, const char* ip) {
         if (!ip || !ip[0] || !_stricmp(ip, "auto")) {
             // no address typed: find the host on the network by its beacon (see BEACON / DISC)
             strcpy(g_peerIp, "(auto: waiting for a host beacon)");
+            EnterCriticalSection(&L);
             g_peerAuto = 0; g_peerKnown = 0; g_peerTok = 0; g_peerPort = MENU_PORT; g_logPort = 0;
+            LeaveCriticalSection(&L);
             OpenLogSink(NULL, 0);
             int wasHost = LOOPBACK_OK && ((g_mode == 1) || !strcmp(g_lastHost, "127.0.0.1"));                 // this very game was the host a moment ago (solo test): it is the host to join
             g_discover = 1;
@@ -634,7 +635,9 @@ static void ApplyMode(int mode, const char* ip) {
     }
     g_discover = 0;
     strcpy(g_peerIp, "(auto: first guest packet)");
+    EnterCriticalSection(&L);
     g_peerAuto = 1; g_peerKnown = 0; g_peerTok = 0; g_peerPort = MENU_PORT; g_logPort = 0;
+    LeaveCriticalSection(&L);
     OpenLogSink(NULL, 0);
     MenuEnable(1);
     LOGF("menu: HOST (listen %d; the guest is learned from its first packet; announcing on UDP %d)", MENU_PORT, BEACON_PORT);
@@ -741,13 +744,19 @@ static void PhApply(const char* b) {   /* "PH <world id> <damage>": queue one pl
         LOGF("player hit packet refused: %s", b);
         return;
     }
+    EnterCriticalSection(&L);
     LONG h = g_phHead;
     if (h - g_phTail < 16) {
         WorldNumEv* e = &g_phIn[h & 15];
         strcpy(e->wid, wid); e->val = (int)pdmg;
         g_phHead = h + 1;
+        LeaveCriticalSection(&L);
         LOGF("player hit queued: %s dmg=%ld", wid, pdmg);
-    } else { g_phTail = h - 15; LOGF("player hit dropped (the script is not consuming it): %s", wid); }
+    } else {
+        g_phTail = h - 15;
+        LeaveCriticalSection(&L);
+        LOGF("player hit dropped (the script is not consuming it): %s", wid);
+    }
 }
 
 static DWORD WINAPI UDP(LPVOID p) {
@@ -803,9 +812,15 @@ static DWORD WINAPI UDP(LPVOID p) {
             int isPose = ((b[0] >= '0' && b[0] <= '9') || b[0] == '-' || b[0] == '.');
             int isHello = (b[0] == 'H' && b[1] == ' ');
             int allowed = isLoop && (TestMode() || LOOPBACK_OK);       /* audit F12: another process on this PC is not the partner unless a test is on */
-            if (!allowed)
-                allowed = SecPeerAdmit(g_mode, g_peerKnown, g_peerAuto, fsrc == g_peerAddr,
-                                       isPose, isHello, g_peerTok, b, peerStale);
+            if (!allowed) {
+                EnterCriticalSection(&L);
+                unsigned long long tokSnap = g_peerTok;
+                int peerKnownSnap = g_peerKnown;
+                unsigned long peerAddrSnap = g_peerAddr;
+                LeaveCriticalSection(&L);
+                allowed = SecPeerAdmit(g_mode, peerKnownSnap, g_peerAuto, fsrc == peerAddrSnap,
+                                       isPose, isHello, tokSnap, b, peerStale);
+            }
             if (!allowed) {
                 static DWORD lastBadLog = 0; static unsigned long lastBadSrc = 0; DWORD tnow = GetTickCount();
                 if (fsrc != lastBadSrc || tnow - lastBadLog > 30000) {
@@ -967,6 +982,7 @@ static DWORD WINAPI UDP(LPVOID p) {
         if (!strncmp(b, "K ", 2)) {      // enemy kill event from the peer: "K x y z id"
             float kx, ky, kz; long kid = 0;
             if (sscanf(b + 2, "%f %f %f %ld", &kx, &ky, &kz, &kid) == 4 && fabsf(kx) < 1e6f && fabsf(ky) < 1e6f && fabsf(kz) < 1e6f) {
+                EnterCriticalSection(&L);
                 int dup = 0;
                 for (int i = 0; i < 32; i++) if (g_kSeen[i] == kid && kid != 0) dup = 1;
                 if (!dup) {
@@ -982,10 +998,12 @@ static DWORD WINAPI UDP(LPVOID p) {
                             e->key[n] = 0;
                         }
                         g_kInHead = h + 1;
-                        if (e->key[0]) LOGF("kill event received #%ld at %.0f %.0f %.0f key %s", kid, kx, ky, kz, e->key);
+                        char kkey[32]; strcpy(kkey, e->key);
+                        LeaveCriticalSection(&L);
+                        if (kkey[0]) LOGF("kill event received #%ld at %.0f %.0f %.0f key %s", kid, kx, ky, kz, kkey);
                         else LOGF("kill event received #%ld at %.0f %.0f %.0f", kid, kx, ky, kz);
-                    }
-                }
+                    } else { LeaveCriticalSection(&L); }
+                } else { LeaveCriticalSection(&L); }
             }
             continue;
         }
@@ -1005,18 +1023,20 @@ static DWORD WINAPI UDP(LPVOID p) {
         if (!strncmp(b, "WD ", 3)) {     // stage 1: a death that names the actor: "WD <world id> <seq>" (a claim from the guest, the authority from the host)
             char wid[44]; long wseq = 0;
             if (SecWorldPkt(b, wid, sizeof wid, &wseq)) {
+                EnterCriticalSection(&L);
                 int dup = 0;
                 for (int i = 0; i < 32; i++) if (g_wSeen[i] == (LONG)wseq && wseq != 0) dup = 1;
-                if (dup) { LOGF("world death dropped (copy of sequence %ld): %s", wseq, wid); continue; }
+                if (dup) { LeaveCriticalSection(&L); LOGF("world death dropped (copy of sequence %ld): %s", wseq, wid); continue; }
                 g_wSeen[g_wSeenN++ & 31] = (LONG)wseq;
                 LONG h = g_wInHead;
                 if (h - g_wInTail < 16) {
                     WorldEv* e = &g_wIn[h & 15];
                     strcpy(e->wid, wid); e->seq = (LONG)wseq;
                     g_wInHead = h + 1;
+                    LeaveCriticalSection(&L);
                     LOGF("world death received: %s (seq %ld) %s", wid, wseq,
                          g_mode == 2 ? "from the host" : "a kill claim from the guest");
-                } else LOGF("world death dropped (the script is not consuming them): %s", wid);
+                } else { LeaveCriticalSection(&L); LOGF("world death dropped (the script is not consuming them): %s", wid); }
             } else LOGF("world death packet refused: it does not name an actor");
             continue;
         }
@@ -1026,24 +1046,28 @@ static DWORD WINAPI UDP(LPVOID p) {
             if (SecWorldStatePkt(b, tag, wid, sizeof wid, &wval, &wseq)) {
                 LONG h;
                 if (b[1] == 'H') {          /* the host's health: idempotent, an out-of-order copy is harmless (the guest only ever lowers health) */
+                    EnterCriticalSection(&L);
                     h = g_hpHead;
                     if (h - g_hpTail < 16) {
                         WorldNumEv* e = &g_hpIn[h & 15];
                         strcpy(e->wid, wid); e->val = (int)wval; e->seq = (LONG)wseq;
                         g_hpHead = h + 1;
-                    } else LOGF("world health dropped (the script is not consuming it): %s", wid);
+                        LeaveCriticalSection(&L);
+                    } else { LeaveCriticalSection(&L); LOGF("world health dropped (the script is not consuming it): %s", wid); }
                 } else {                    /* a damage claim must be applied exactly once */
+                    EnterCriticalSection(&L);
                     int dup = 0;
                     for (int i = 0; i < 32; i++) if (g_hitSeen[i] == (LONG)wseq && wseq != 0) dup = 1;
-                    if (dup) continue;
+                    if (dup) { LeaveCriticalSection(&L); continue; }
                     g_hitSeen[g_hitSeenN++ & 31] = (LONG)wseq;
                     h = g_hitHead;
                     if (h - g_hitTail < 16) {
                         WorldNumEv* e = &g_hitIn[h & 15];
                         strcpy(e->wid, wid); e->val = (int)wval; e->seq = (LONG)wseq;
                         g_hitHead = h + 1;
+                        LeaveCriticalSection(&L);
                         LOGF("world damage claim received: %s %ld", wid, wval);
-                    } else LOGF("world damage dropped (the script is not consuming it): %s", wid);
+                    } else { LeaveCriticalSection(&L); LOGF("world damage dropped (the script is not consuming it): %s", wid); }
                 }
             } else LOGF("world health packet refused: bad id, value or format");
             continue;
@@ -1055,6 +1079,7 @@ static DWORD WINAPI UDP(LPVOID p) {
         if (!strncmp(b, "WP ", 3)) {     // stage 2: "WP <world id> <x> <y> <z> <yaw>": where that actor stands on the host
             char wid[44]; long wx, wy, wz, wyaw;
             if (SecWorldPosPkt(b, wid, sizeof wid, &wx, &wy, &wz, &wyaw)) {
+                EnterCriticalSection(&L);
                 LONG h = g_posHead;
                 if (h - g_posTail < 32) {
                     WorldPosEv* e = &g_posIn[h & 31];
@@ -1062,6 +1087,7 @@ static DWORD WINAPI UDP(LPVOID p) {
                     e->p[0] = (int)wx; e->p[1] = (int)wy; e->p[2] = (int)wz; e->yaw = (int)wyaw;
                     g_posHead = h + 1;
                 } else g_posTail = h - 31;      /* full: drop the oldest, a position is only worth the newest */
+                LeaveCriticalSection(&L);
             } else LOGF("world position packet refused: bad id or format");
             continue;
         }
@@ -1452,18 +1478,19 @@ static DWORD WINAPI STACKSAMP(LPVOID p) {
        fight, and a sample taken at the intro is all WaitMessage (that is what the first attempt produced). */
     for (int w = 0; w < 1200 && !g_quit; w++) {           /* up to 300 s */
         if (g_wdSeen) break;
-        Sleep(250);
+        SleepQ(250);
     }
-    if (!g_wdSeen) LOGF("stack: no world death in 5 minutes, sampling anyway (the frames may not be AI)");
-    Sleep(1500);
+    if (!g_wdSeen && !g_quit) LOGF("stack: no world death in 5 minutes, sampling anyway (the frames may not be AI)");
+    SleepQ(1500);
     if (g_quit) return 0;
     /* the thread to sample: the one that owns the game window, else the busiest thread of the process (the game's main thread).
        A minimised game only pumps messages, so wait until its window is up: a sample taken then would be all WaitMessage. */
     for (int w2 = 0; w2 < 600 && !g_quit; w2++) {
         HWND gw0 = NULL; EnumWindows(DummyFindWnd, (LPARAM)&gw0);
         if (gw0 && !IsIconic(gw0)) break;
-        Sleep(500);
+        SleepQ(500);
     }
+    if (g_quit) return 0;
     HANDLE h = NULL;
     { HWND gw = NULL; EnumWindows(DummyFindWnd, (LPARAM)&gw);
       if (gw) { DWORD wid = 0; DWORD wt = GetWindowThreadProcessId(gw, &wid);   /* the RETURN value is the thread id; the out param is the process id (feeding the pid to OpenThread gave error 87 and 0 samples) */
@@ -1531,7 +1558,7 @@ again:
         Sleep(10);
     }
     FILE* f = fopen(path, g_stackRounds ? "a" : "w");   /* the first round starts the file, later rounds append */
-    if (!f) { LOGF("stack: cannot write %s", path); return 0; }
+    if (!f) { LOGF("stack: cannot write %s", path); CloseHandle(h); return 0; }
     fprintf(f, "=== stack sample: %d samples ~10 ms apart, game thread %lu, round %ld, wall %s\n", got, (unsigned long)g_gameTid, (long)g_stackRounds + 1, "");
     /* EIP histogram */
     fprintf(f, "-- suspended EIP histogram\n");
@@ -2040,12 +2067,12 @@ static DWORD WINAPI AUTOSTART(LPVOID p) {
     fclose(f);
     map[n] = 0;
     if (!n) { LOGF("autostart: coop_autostart.txt is empty or has no level name"); return 0; }
-    Sleep(4000);
-    for (int attempt = 0; attempt < 15; attempt++) {
+    SleepQ(4000);
+    for (int attempt = 0; attempt < 15 && !g_quit; attempt++) {
         char cmd[80];
         _snprintf(cmd, sizeof cmd, "map %s\n", map);
         if (CbufAdd(cmd)) { LOGF("autostart: console \"map %s\" queued", map); return 0; }
-        Sleep(1000);
+        SleepQ(1000);
     }
     LOGF("autostart: could not queue \"map %s\" (the console buffer is not ready)", map);
     return 0;
@@ -2169,7 +2196,7 @@ static void PaintStatus(DWORD dv) {
     int live = lr > 0 && (now - lr) < 2000.0;
     LONG m = g_mode;
     int L = CoopLang();
-    int verBad = g_verBadMs && (LONG)(GetTickCount() - (DWORD)g_verBadMs) < 6000;
+    int verBad = VerMismatch();
     if (g_bHold) strcpy(t, COOP_TXT[L][CT_WAITING]);       /* the loading screen shows this line while the game is held for the partner */
     else if (verBad && m != 0) strcpy(t, "VERSION MISMATCH - update both PCs");
     else if (m == 0) strcpy(t, COOP_TXT[L][CT_IDLE]);
@@ -2245,40 +2272,69 @@ static BOOL WINAPI MyGetCursorPos(LPPOINT pt) {
 }
 static BOOL WINAPI MySetCursorPos(int x, int y) { return SetCursorPos(x, y); }
 static int RemoveRaw(void) {   /* 1 = the raw-input thread is gone (or was never there); 0 = it is still running */
-    if (!g_rawOn) return 1;
+    EnterCriticalSection(&L);
+    if (!g_rawOn) { LeaveCriticalSection(&L); return 1; }
     DWORD old;
     if (VirtualProtect((void*)(ULONG_PTR)RAW_PTR_GET, 8, PAGE_READWRITE, &old)) {
         *(DWORD*)(ULONG_PTR)RAW_PTR_GET = g_rawOrigGet; *(DWORD*)(ULONG_PTR)RAW_PTR_SET = g_rawOrigSet;
         VirtualProtect((void*)(ULONG_PTR)RAW_PTR_GET, 8, old, &old);
     }
     g_rawOn = 0;
-    if (g_rawThread) {
-        PostThreadMessageA(g_rawThreadId, WM_QUIT, 0, 0);
-        DWORD w = WaitForSingleObject(g_rawThread, 2000);
-        if (w != WAIT_OBJECT_0) { LOGF("raw mouse: the thread did not stop, the DLL must stay loaded"); return 0; }   /* never free the DLL under a running thread */
-        CloseHandle(g_rawThread); g_rawThread = NULL;
+    HANDLE th = g_rawThread;
+    DWORD tid = g_rawThreadId;
+    g_rawThread = NULL;
+    g_rawThreadId = 0;
+    LeaveCriticalSection(&L);
+    if (th) {
+        PostThreadMessageA(tid, WM_QUIT, 0, 0);
+        DWORD w = WaitForSingleObject(th, 2000);
+        if (w != WAIT_OBJECT_0) {
+            EnterCriticalSection(&L);
+            g_rawThread = th; g_rawThreadId = tid;
+            LeaveCriticalSection(&L);
+            LOGF("raw mouse: the thread did not stop, the DLL must stay loaded");
+            return 0;   /* never free the DLL under a running thread */
+        }
+        CloseHandle(th);
     }
     LOGF("raw mouse: off (pointers restored, %ld raw events seen)", (long)g_rawEvents);
     return 1;
 }
 static void InstallRaw(void) {
-    if (g_rawOn) return;
+    EnterCriticalSection(&L);
+    if (g_rawOn) { LeaveCriticalSection(&L); return; }
     HMODULE u = GetModuleHandleA("user32.dll");
     DWORD wantGet = (DWORD)(ULONG_PTR)GetProcAddress(u, "GetCursorPos"), wantSet = (DWORD)(ULONG_PTR)GetProcAddress(u, "SetCursorPos");
     DWORD curGet = 0, curSet = 0;
-    if (!SC(&curGet, (void*)(ULONG_PTR)RAW_PTR_GET, 4) || !SC(&curSet, (void*)(ULONG_PTR)RAW_PTR_SET, 4)) { LOGF("raw mouse: engine pointers unreadable, not installed"); return; }
+    if (!SC(&curGet, (void*)(ULONG_PTR)RAW_PTR_GET, 4) || !SC(&curSet, (void*)(ULONG_PTR)RAW_PTR_SET, 4)) {
+        LeaveCriticalSection(&L);
+        LOGF("raw mouse: engine pointers unreadable, not installed");
+        return;
+    }
     if (curGet != wantGet || curSet != wantSet) {
+        LeaveCriticalSection(&L);
         LOGF("raw mouse: NOT installed, the engine pointers are not user32's functions (GetCursorPos engine %08lX user32 %08lX, SetCursorPos engine %08lX user32 %08lX)", curGet, wantGet, curSet, wantSet);
         return;
     }
     g_rawOrigGet = curGet; g_rawOrigSet = curSet; g_rawDx = g_rawDy = 0; g_rawEvents = 0;
-    g_rawThread = CreateThread(0, 0, RAWTHREAD, 0, 0, &g_rawThreadId);
-    if (!g_rawThread) { LOGF("raw mouse: thread failed"); return; }
+    HANDLE th = CreateThread(0, 0, RAWTHREAD, 0, 0, &g_rawThreadId);
+    if (!th) { LeaveCriticalSection(&L); LOGF("raw mouse: thread failed"); return; }
     DWORD old;
-    if (!VirtualProtect((void*)(ULONG_PTR)RAW_PTR_GET, 8, PAGE_READWRITE, &old)) { LOGF("raw mouse: VirtualProtect failed (%lu)", GetLastError()); PostThreadMessageA(g_rawThreadId, WM_QUIT, 0, 0); return; }
+    if (!VirtualProtect((void*)(ULONG_PTR)RAW_PTR_GET, 8, PAGE_READWRITE, &old)) {
+        DWORD tid = g_rawThreadId;
+        g_rawThreadId = 0;
+        LeaveCriticalSection(&L);
+        LOGF("raw mouse: VirtualProtect failed (%lu)", GetLastError());
+        PostThreadMessageA(tid, WM_QUIT, 0, 0);
+        WaitForSingleObject(th, 1000);
+        CloseHandle(th);
+        return;
+    }
     *(DWORD*)(ULONG_PTR)RAW_PTR_GET = (DWORD)(ULONG_PTR)MyGetCursorPos; *(DWORD*)(ULONG_PTR)RAW_PTR_SET = (DWORD)(ULONG_PTR)MySetCursorPos;
     VirtualProtect((void*)(ULONG_PTR)RAW_PTR_GET, 8, old, &old);
+    g_rawThread = th;
     g_rawOn = 1;
+    LeaveCriticalSection(&L);
     LOGF("raw mouse: ON (engine pointers swapped; raw input registered)");
 }
 
@@ -2377,8 +2433,12 @@ static int AcceptSaves(void) {
 
 static void SaveReceive(SOCKET c) {                    /* one incoming checkpoint; ACK only after a complete write */
     DWORD tmo = 10000; setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tmo, sizeof tmo);
+    DWORD deadline = GetTickCount() + 30000;
     char hdr[160]; int hl = 0;
-    while (hl < (int)sizeof hdr - 1) { char ch; if (recv(c, &ch, 1, 0) != 1) return; if (ch == '\n') break; hdr[hl++] = ch; }
+    while (hl < (int)sizeof hdr - 1) {
+        if (g_quit || (LONG)(GetTickCount() - deadline) > 0) return;
+        char ch; if (recv(c, &ch, 1, 0) != 1) return; if (ch == '\n') break; hdr[hl++] = ch;
+    }
     hdr[hl] = 0;
     char nm[80]; long sz = 0; unsigned long hcrc = 0;
     int fields = sscanf(hdr, "COOPSAVE %79s %ld %lx", nm, &sz, &hcrc);
@@ -2388,7 +2448,12 @@ static void SaveReceive(SOCKET c) {                    /* one incoming checkpoin
     if (!AcceptSaves()) { LOGF("checkpoint %s ignored: coop_accept_saves is off", nm); SaveReply(c, 2, 0, NULL); return; }
     char* buf = (char*)malloc((size_t)sz); if (!buf) { SaveReply(c, 0, 0, "out of memory"); return; }
     long got = 0;
-    while (got < sz) { int n = recv(c, buf + got, (int)(sz - got > 65536 ? 65536 : sz - got), 0); if (n <= 0) break; got += n; }
+    while (got < sz) {
+        if (g_quit || (LONG)(GetTickCount() - deadline) > 0) break;
+        int n = recv(c, buf + got, (int)(sz - got > 65536 ? 65536 : sz - got), 0);
+        if (n <= 0) break;
+        got += n;
+    }
     if (got != sz) { LOGF("checkpoint %s: receive incomplete (%ld of %ld bytes)", nm, got, sz); free(buf); SaveReply(c, 0, 0, "short body"); return; }
     if (!SecSvgOk((const unsigned char*)buf, sz)) {                      /* audit F3: only what looks like a saved game of this game is written to the save folder */
         LOGF("checkpoint %s refused: it does not look like a saved game of this game (%ld bytes)", nm, sz); free(buf); SaveReply(c, 0, 0, "not a saved game"); return;
@@ -2421,7 +2486,7 @@ static void SaveReceive(SOCKET c) {                    /* one incoming checkpoin
     /* every place the engine may reload from: coopshared.svg (loaded by name), the file sv_lastSaveGame points to, the profile save of the map */
     char last[96] = ""; DWORD dl = FastDvar("sv_lastSaveGame"); if (dl) CvPeek(dl, last, sizeof last);
     char target[MAX_PATH] = ""; int okTarget = 0;
-    if (!strncmp(last, "players", 7) && !strstr(last, "..") && strlen(last) > 4 && !_stricmp(last + strlen(last) - 4, ".svg")) {
+    if (!strncmp(last, "players", 7) && (last[7] == '\\' || last[7] == '/') && !strstr(last, "..") && strlen(last) > 4 && !_stricmp(last + strlen(last) - 4, ".svg")) {
         okTarget = 1;
         for (const char* q = last; *q; q++) if (!((*q >= 'A' && *q <= 'Z') || (*q >= 'a' && *q <= 'z') || (*q >= '0' && *q <= '9') || *q == '_' || *q == '-' || *q == '.' || *q == '\\' || *q == '/')) okTarget = 0;
         if (okTarget) { _snprintf(target, sizeof target, "%smain\\%s", g_dir, last); target[sizeof target - 1] = 0; for (char* q = target; *q; q++) if (*q == '/') *q = '\\'; }
@@ -2549,6 +2614,7 @@ static DWORD WINAPI SAVESYNC(LPVOID p) {
 // ---- The "waiting for the other player" notice: a small top-most window of OUR OWN above the game window. The game draws nothing of its own on the loading
 // screen and while it is held, so the engine cannot show this; a Win32 window does not depend on the engine. Click-through, never takes the focus.
 static HWND g_ovl;
+static int g_ovlReg = 0;
 static LRESULT CALLBACK OvlProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_PAINT) {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
@@ -2576,8 +2642,7 @@ static void OverlayTick(void) {          /* called by the WIN thread every 100 m
     if (want && !g_ovl) {
         HWND gw = NULL; EnumWindows(FindWnd, (LPARAM)&gw);
         if (!gw) return;
-        static int reg = 0;
-        if (!reg) { WNDCLASSA wc; memset(&wc, 0, sizeof wc); wc.lpfnWndProc = OvlProc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "CoopWaitOvl"; wc.hCursor = LoadCursor(NULL, IDC_ARROW); RegisterClassA(&wc); reg = 1; }
+        if (!g_ovlReg) { WNDCLASSA wc; memset(&wc, 0, sizeof wc); wc.lpfnWndProc = OvlProc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "CoopWaitOvl"; wc.hCursor = LoadCursor(NULL, IDC_ARROW); RegisterClassA(&wc); g_ovlReg = 1; }
         RECT r; GetWindowRect(gw, &r);
         int w = 560, h = 96, x = r.left + ((r.right - r.left) - w) / 2, y = r.top + (int)((r.bottom - r.top) * 0.78) - h / 2;
         g_ovl = CreateWindowExA(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, "CoopWaitOvl", "", WS_POPUP, x, y, w, h, NULL, NULL, GetModuleHandleA(NULL), NULL);
@@ -2604,7 +2669,12 @@ static DWORD WINAPI WIN(LPVOID p) {
     for (int tick = 0;; tick++) {
         SleepQ(100);
         OverlayTick();
-        if (g_quit) { RemoveRaw(); return 0; }
+        if (g_quit) {
+            if (g_ovl) { DestroyWindow(g_ovl); g_ovl = NULL; }
+            if (g_ovlReg) { UnregisterClassA("CoopWaitOvl", GetModuleHandleA(NULL)); g_ovlReg = 0; }
+            RemoveRaw();
+            return 0;
+        }
         if ((GetAsyncKeyState(VK_F8) & 0x8000) && !g_f8Down) {   /* F8: go to the partner (only while the game window is in front) */
             HWND gw = NULL; EnumWindows(FindWnd, (LPARAM)&gw);
             if (gw && GetForegroundWindow() == gw) { g_tpPending = 1; LOGF("teleport: F8 pressed, going to the partner"); }
@@ -3188,12 +3258,19 @@ static void __cdecl H_coop_send_kill_key(void) {        /* coop_send_kill_key(or
         LOGF("kill event sent #%ld at %.0f %.0f %.0f key %s", (long)id, o[0], o[1], o[2], key[0] ? key : "-");
     } else LOGF("kill event #%ld NOT sent (no peer yet)", (long)id);
 }
-static void __cdecl H_coop_kill_count(void) { E_AddInt((int)(g_kInHead - g_kInTail)); }       /* int coop_kill_count(): received kills waiting */
+static void __cdecl H_coop_kill_count(void) {
+    EnterCriticalSection(&L);
+    int cnt = (int)(g_kInHead - g_kInTail);
+    LeaveCriticalSection(&L);
+    E_AddInt(cnt);
+}       /* int coop_kill_count(): received kills waiting */
 static void __cdecl H_coop_pop_kill(void) {                                                    /* vector coop_pop_kill(): the oldest one */
     float v[3] = { 0, 0, 0 };
+    EnterCriticalSection(&L);
     LONG t = g_kInTail;
     g_lastKillKey[0] = 0;
     if (g_kInHead - t > 0) { KillEv* e = &g_kIn[t & 15]; v[0] = e->p[0]; v[1] = e->p[1]; v[2] = e->p[2]; strcpy(g_lastKillKey, e->key); g_kInTail = t + 1; }
+    LeaveCriticalSection(&L);
     E_AddVector(v);
 }
 static void __cdecl H_coop_kill_key(void) { E_AddString(g_lastKillKey); }                      /* string coop_kill_key(): the key of the kill event popped last, or "" */
@@ -3220,8 +3297,10 @@ static void __cdecl H_coop_send_world(void) {           /* coop_send_world(world
 }
 static void __cdecl H_coop_world_pop(void) {            /* string coop_world_pop(): the oldest received world death, or "" when there is none */
     char wid[44] = "";
+    EnterCriticalSection(&L);
     LONG t = g_wInTail;
     if (g_wInHead - t > 0) { strcpy(wid, g_wIn[t & 15].wid); g_wInTail = t + 1; }
+    LeaveCriticalSection(&L);
     E_AddString(wid);
 }
 /* Stage 1, health: the host owns the health of an axis actor. The guest reports the damage its own copy took ("HD"), the host applies it to
@@ -3271,14 +3350,17 @@ static void __cdecl H_coop_send_world_hit(void) {       /* coop_send_world_hit(w
 }
 static void __cdecl H_coop_world_state_pop(void) {      /* string coop_world_state_pop(): the oldest received health of an actor, or "" */
     char wid[44] = "";
+    EnterCriticalSection(&L);
     LONG t = g_hpTail;
     g_lastHpVal = 0;
     if (g_hpHead - t > 0) { strcpy(wid, g_hpIn[t & 15].wid); g_lastHpVal = g_hpIn[t & 15].val; g_hpTail = t + 1; }
+    LeaveCriticalSection(&L);
     E_AddString(wid);
 }
 static void __cdecl H_coop_world_state_hp(void) { E_AddInt(g_lastHpVal); }    /* int coop_world_state_hp(): the health of the entry popped last */
 static void __cdecl H_coop_world_hit_pop(void) {        /* string coop_world_hit_pop(): "<world id> <damage>" of the oldest claim, or "" - one builtin instead of two (the table holds 64) */
     char out[64] = "";
+    EnterCriticalSection(&L);
     LONG t = g_hitTail;
     g_lastHitVal = 0;
     if (g_hitHead - t > 0) {
@@ -3286,6 +3368,7 @@ static void __cdecl H_coop_world_hit_pop(void) {        /* string coop_world_hit
         _snprintf(out, sizeof out - 1, "%s %d", g_hitIn[t & 15].wid, (int)g_lastHitVal);
         g_hitTail = t + 1;
     }
+    LeaveCriticalSection(&L);
     E_AddString(out);
 }
 static void __cdecl H_coop_send_player_hit(void) {       /* coop_send_player_hit(worldId, damage): host -> guest, an enemy hit the guest player */
@@ -3307,6 +3390,7 @@ static void __cdecl H_coop_send_player_hit(void) {       /* coop_send_player_hit
 }
 static void __cdecl H_coop_player_hit_pop(void) {         /* string coop_player_hit_pop(): "<world id> <damage>" of the oldest event, or "" */
     char out[64] = "";
+    EnterCriticalSection(&L);
     LONG t = g_phTail;
     g_lastPhDmg = 0;
     if (g_phHead - t > 0) {
@@ -3314,6 +3398,7 @@ static void __cdecl H_coop_player_hit_pop(void) {         /* string coop_player_
         _snprintf(out, sizeof out - 1, "%s %d", g_phIn[t & 15].wid, (int)g_lastPhDmg);
         g_phTail = t + 1;
     }
+    LeaveCriticalSection(&L);
     E_AddString(out);
 }
 static void __cdecl H_coop_world_ask(void) {            /* coop_world_ask(): guest -> host, "send me a snapshot of the world" */
@@ -3353,6 +3438,7 @@ static void __cdecl H_coop_send_world_pos(void) {       /* coop_send_world_pos(w
 }
 static void __cdecl H_coop_world_pos_pop(void) {        /* string coop_world_pos_pop(): the oldest received position event, or "" */
     char wid[44] = "";
+    EnterCriticalSection(&L);
     LONG t = g_posTail;
     g_lastPos[0] = g_lastPos[1] = g_lastPos[2] = g_lastPos[3] = 0;
     if (g_posHead - t > 0) {
@@ -3361,6 +3447,7 @@ static void __cdecl H_coop_world_pos_pop(void) {        /* string coop_world_pos
         g_lastPos[0] = e->p[0]; g_lastPos[1] = e->p[1]; g_lastPos[2] = e->p[2]; g_lastPos[3] = e->yaw;
         g_posTail = t + 1;
     }
+    LeaveCriticalSection(&L);
     E_AddString(wid);
 }
 static void __cdecl H_coop_world_pos_org(void) {        /* vector coop_world_pos_org(): the position of the event popped last */
@@ -3758,8 +3845,10 @@ __declspec(dllexport) int __cdecl CoopStop(void) {
     LOGF("bridge %s: stopped", BRIDGE_VERSION);
     if (CSVF) { fclose(CSVF); CSVF = NULL; }
     if (WLOGF) { fclose(WLOGF); WLOGF = NULL; }
+    if (BU) { free(BU); BU = NULL; }
     if (g_mutex) { ReleaseMutex(g_mutex); CloseHandle(g_mutex); g_mutex = NULL; }   // the next copy takes it
     { FILE* f = F; F = NULL; fclose(f); }
+    WSACleanup();
     return 1;
 }
 
