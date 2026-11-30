@@ -1814,7 +1814,7 @@ coop_pose_move()
                     self.coop_vwait = gettime() + 3000;
             }
         }
-        else if ((pstv != 4 || coop_peer_parent() == 0) && isdefined(self.coop_veh))
+        else if ((pstv != 4 || coop_peer_parent() == 0) && isdefined(self.coop_veh) && !isdefined(self.coop_veh_lock))
         {
             self unlink();
             self.coop_veh = undefined;
@@ -4249,7 +4249,7 @@ foreach ($lv in $Levels) {
 coop_rhine_guest_ride()
 {
 	anchor = spawn("script_origin", level.buffalo.origin);
-	anchor linkto(level.buffalo, "tag_body", (-38, 0, 26), (0, 0, 0));
+	anchor linkto(level.buffalo, "tag_guy2", (0, 0, 0), (0, 0, 0));
 	level.player linkto(anchor);
 	wait 0.5;
 	if (isdefined(level.buffalo))
@@ -4273,22 +4273,24 @@ coop_rhine_buffalo_puppet()
 	if (isdefined(level.landed) || !isdefined(level.coop_puppet) || !isdefined(level.buffalo))
 		return;
 	p = level.coop_puppet;
+	p.coop_veh_lock = true;
 	p.coop_veh = true;
 	if (coop_is_guest())
 	{
-		p linkto(level.buffalo, "tag_body", (42, 0, 32), (0, 0, 0));
+		p linkto(level.buffalo, "tag_player", (0, 0, -16), (0, 0, 0));
 		if (coop_p2_ready())
 			p coop_p2_set(9);
 	}
 	else
 	{
-		p linkto(level.buffalo, "tag_body", (-38, 0, 26), (0, 0, 0));
+		p linkto(level.buffalo, "tag_guy2", (0, 0, 0), (0, 0, 0));
 	}
 	while (!isdefined(level.landed) && isdefined(level.buffalo) && isdefined(p))
 		wait 0.1;
 	if (isdefined(p))
 	{
 		p unlink();
+		p.coop_veh_lock = undefined;
 		p.coop_veh = undefined;
 	}
 }
