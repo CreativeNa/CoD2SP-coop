@@ -4587,6 +4587,32 @@ coop_decoytown_hide_puppet()
 }
 '@
     }
+    elseif ($lv -eq 'duhoc_assault') {
+        $lvCode = $lvCode -replace 'coop_orig_main\(\)\s*\{', "coop_orig_main()`n{`n`tlevel.coop_rhine_hide = true;`n`tlevel thread coop_duhoc_hide_puppet();"
+        $lvCode += @'
+
+coop_duhoc_hide_puppet()
+{
+	while (!isdefined(level.player))
+		wait 0.1;
+	// Wait until local player gets a weapon after the medic intro sequence
+	while (level.player getcurrentweapon() == "none" || level.player getcurrentweapon() == "")
+		wait 0.1;
+	// Also wait until the partner has a weapon (not still in boat/medic intro)
+	while (coop_peer_weapon() == 0)
+		wait 0.1;
+	level.coop_rhine_hide = undefined;
+	if (isdefined(level.coop_puppet))
+	{
+		p = level.coop_puppet;
+		if (isdefined(p.coop_p2) && p.coop_p2 != 0 && isdefined(p.coop_b))
+			p.coop_b show();
+		else
+			p show();
+	}
+}
+'@
+    }
     $entries[$lv] = $lvCode + $coop
 }
 # the stock maps/_utility.gsc with two hooks: flag_set reports a new flag to the partner (coop_flag_local), flag_clear marks it as a toggle
