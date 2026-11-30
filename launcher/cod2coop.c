@@ -290,11 +290,23 @@ static int inject(DWORD pid, const char* dll) {
     size_t n = strlen(dll) + 1;
     void* mem = VirtualAllocEx(p, NULL, n, MEM_COMMIT, PAGE_READWRITE);
     if (!mem) { printf("  VirtualAllocEx failed (error %lu)\n", GetLastError()); CloseHandle(p); return 0; }
-    WriteProcessMemory(p, mem, dll, n, NULL);
+    if (!WriteProcessMemory(p, mem, dll, n, NULL)) {
+        printf("  WriteProcessMemory failed (error %lu)\n", GetLastError());
+        VirtualFreeEx(p, mem, 0, MEM_RELEASE); CloseHandle(p); return 0;
+    }
     FARPROC ll = GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryA");
+    if (!ll) {
+        printf("  LoadLibraryA not found (error %lu)\n", GetLastError());
+        VirtualFreeEx(p, mem, 0, MEM_RELEASE); CloseHandle(p); return 0;
+    }
     HANDLE t = CreateRemoteThread(p, NULL, 0, (LPTHREAD_START_ROUTINE)ll, mem, 0, NULL);
     if (!t) { printf("  CreateRemoteThread failed (error %lu)\n", GetLastError()); VirtualFreeEx(p, mem, 0, MEM_RELEASE); CloseHandle(p); return 0; }
-    WaitForSingleObject(t, 15000);
+    DWORD w = WaitForSingleObject(t, 15000);
+    if (w != WAIT_OBJECT_0) {
+        printf("  remote LoadLibraryA timed out or failed (wait %lu)\n", w);
+        CloseHandle(t); CloseHandle(p);
+        return 0;
+    }
     DWORD mod = 0; GetExitCodeThread(t, &mod);
     CloseHandle(t); VirtualFreeEx(p, mem, 0, MEM_RELEASE); CloseHandle(p);
     return mod != 0;
@@ -361,23 +373,41 @@ static int is_ours(const char* path, const unsigned char* blob, unsigned long le
 // the result is written next to the game. coop_mod_version.txt remembers which release built it.
 static int make_dirs(const char* path) {
     char t[MAX_PATH]; strncpy(t, path, sizeof t - 1); t[sizeof t - 1] = 0;
-    for (char* p = t + 3; *p; p++) if (*p == '\\') { *p = 0; CreateDirectoryA(t, NULL); *p = '\\'; }
+    if (strlen(t) > 3) {
+        for (char* p = t + 3; *p; p++) if (*p == '\\') { *p = 0; CreateDirectoryA(t, NULL); *p = '\\'; }
+    }
     return CreateDirectoryA(t, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+static void rmdir_recursive(const char* dir) {
+    char pat[MAX_PATH];
+    if (!dir || !dir[0]) return;
+    _snprintf(pat, sizeof pat - 1, "%s\\*", dir); pat[sizeof pat - 1] = 0;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+            char sub[MAX_PATH];
+            join(sub, sizeof sub, dir, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                SetFileAttributesA(sub, FILE_ATTRIBUTE_NORMAL);
+                rmdir_recursive(sub);
+            } else {
+                SetFileAttributesA(sub, FILE_ATTRIBUTE_NORMAL);
+                DeleteFileA(sub);
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    SetFileAttributesA(dir, FILE_ATTRIBUTE_NORMAL);
+    RemoveDirectoryA(dir);
 }
 
 static int put_payload(const char* root, const char* rel, const unsigned char* data, unsigned long len) {
     char p[MAX_PATH], d[MAX_PATH]; join(p, sizeof p, root, rel);
     strncpy(d, p, sizeof d - 1); d[sizeof d - 1] = 0; char* sl = strrchr(d, '\\'); if (sl) { *sl = 0; make_dirs(d); }
     return write_file(p, data, len);
-}
-
-static void run_hidden(char* cmd, const char* cwd, DWORD ms, DWORD* exitCode, int* finished) {
-    STARTUPINFOA si; PROCESS_INFORMATION pi; memset(&si, 0, sizeof si); si.cb = sizeof si; si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
-    *finished = 0; *exitCode = 1;
-    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, cwd, &si, &pi)) { printf("  could not start a helper process (windows error %lu)\n", GetLastError()); return; }
-    DWORD w = WaitForSingleObject(pi.hProcess, ms);
-    if (w == WAIT_OBJECT_0) { GetExitCodeProcess(pi.hProcess, exitCode); *finished = 1; } else TerminateProcess(pi.hProcess, 1);
-    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
 }
 
 // audit F9: the name of the work folder is random (it was the process number and the tick count), and a script that was written is compared with the
@@ -419,14 +449,39 @@ static int build_mod_iwd(const char* game, const char* dest) {
     strncpy(g, game, sizeof g - 1); g[sizeof g - 1] = 0; { size_t n = strlen(g); while (n > 3 && g[n - 1] == '\\') g[--n] = 0; }
     int built = 0;
     if (ok) {
-        char cmd[4096];
+        char cmd[4096], oldTemp[MAX_PATH] = "", oldTmp[MAX_PATH] = "";
         char ptmp[MAX_PATH]; join(ptmp, sizeof ptmp, root, "tmp"); make_dirs(ptmp);   // the build gets its own TEMP: the user's one may be locked down
-        _snprintf(cmd, sizeof cmd - 1, "cmd.exe /c \"set \"TEMP=%s\"&& set \"TMP=%s\"&& \"powershell.exe\" -NoProfile -ExecutionPolicy Bypass -File \"%s\" -GameDir \"%s\" -TestDir \"%s\" -Probe net7 -Level moscow -Levels all -Install > \"%s\" 2>&1\"",
-                  ptmp, ptmp, script, g, scratch, logp);
+        DWORD hasOldTemp = GetEnvironmentVariableA("TEMP", oldTemp, sizeof oldTemp);
+        DWORD hasOldTmp = GetEnvironmentVariableA("TMP", oldTmp, sizeof oldTmp);
+        SetEnvironmentVariableA("TEMP", ptmp);
+        SetEnvironmentVariableA("TMP", ptmp);
+        _snprintf(cmd, sizeof cmd - 1, "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%s\" -GameDir \"%s\" -TestDir \"%s\" -Probe net7 -Level moscow -Levels all -Install",
+                  script, g, scratch);
         cmd[sizeof cmd - 1] = 0;
         printf("  building the mod from your game files (about half a minute)...\n"); fflush(stdout);
-        DWORD ec; int fin;
-        run_hidden(cmd, root, 300000, &ec, &fin);
+        DWORD ec = 1; int fin = 0;
+        SECURITY_ATTRIBUTES sa; memset(&sa, 0, sizeof sa); sa.nLength = sizeof sa; sa.bInheritHandle = TRUE;
+        HANDLE hLog = CreateFileA(logp, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        STARTUPINFOA si; PROCESS_INFORMATION pi; memset(&si, 0, sizeof si); si.cb = sizeof si;
+        si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+        BOOL inherit = FALSE;
+        if (hLog != INVALID_HANDLE_VALUE) {
+            si.dwFlags |= STARTF_USESTDHANDLES;
+            si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+            si.hStdOutput = hLog;
+            si.hStdError = hLog;
+            inherit = TRUE;
+        }
+        if (CreateProcessA(NULL, cmd, NULL, NULL, inherit, CREATE_NO_WINDOW, NULL, root, &si, &pi)) {
+            DWORD w = WaitForSingleObject(pi.hProcess, 300000);
+            if (w == WAIT_OBJECT_0) { GetExitCodeProcess(pi.hProcess, &ec); fin = 1; } else TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        } else {
+            printf("  could not start PowerShell (windows error %lu)\n", GetLastError());
+        }
+        if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
+        SetEnvironmentVariableA("TEMP", (hasOldTemp > 0 && hasOldTemp < sizeof oldTemp) ? oldTemp : NULL);
+        SetEnvironmentVariableA("TMP", (hasOldTmp > 0 && hasOldTmp < sizeof oldTmp) ? oldTmp : NULL);
         char built_iwd[MAX_PATH]; join(built_iwd, sizeof built_iwd, scratchMain, "zz_coop.iwd");
         if (!file_exists(built_iwd)) { char alt[MAX_PATH]; join(alt, sizeof alt, scratch, "mods\\coop\\z_coop.iwd"); if (file_exists(alt)) strcpy(built_iwd, alt); }   // the same archive, written first
         size_t n = 0; unsigned char* b = (fin && file_exists(built_iwd)) ? read_file(built_iwd, &n) : NULL;
@@ -444,8 +499,7 @@ static int build_mod_iwd(const char* game, const char* dest) {
         if (lg && n) { size_t from = n > 1200 ? n - 1200 : 0; printf("  --- last lines of the build log ---\n%.*s\n  ---\n", (int)(n - from), (const char*)lg + from); }
         free(lg);
     }
-    { char rc[MAX_PATH * 2]; _snprintf(rc, sizeof rc - 1, "cmd.exe /c rmdir /s /q \"%s\"", root); rc[sizeof rc - 1] = 0;
-      DWORD ec; int fin; run_hidden(rc, NULL, 20000, &ec, &fin); }
+    rmdir_recursive(root);
     return built;
 }
 
@@ -720,7 +774,7 @@ static int cmd_logs(Opt* o) {
     CreateDirectoryA(stage, NULL);
 
     int cnt = 0;
-    static const char* plain[] = { "coop5.log", "coop_net.csv", "coop_mod_version.txt", "coop_prefs.cfg", "coop_window.txt", "coop_mouse.txt", "main\\console.log" };
+    static const char* plain[] = { "coop5.log", "coop_net.csv", "coop_mod_version.txt", "main\\coop_prefs.cfg", "coop_window.txt", "coop_mouse.txt", "main\\console.log" };
     for (int i = 0; i < (int)(sizeof plain / sizeof plain[0]); i++) {
         char src[MAX_PATH]; join(src, sizeof src, o->game, plain[i]);
         if (!file_exists(src)) continue;
@@ -755,12 +809,7 @@ static int cmd_logs(Opt* o) {
         CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
         packed = file_exists(zip);
     } else printf("  cannot start PowerShell to make the zip\n");
-    char rm[MAX_PATH + 64];
-    _snprintf(rm, sizeof rm, "cmd.exe /c rmdir /s /q \"%s\"", stage); rm[sizeof rm - 1] = 0;
-    memset(&si, 0, sizeof si); si.cb = sizeof si; si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
-    if (CreateProcessA(NULL, rm, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, 10000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    }
+    rmdir_recursive(stage);
     if (!packed) { printf("  the zip was not created\n"); return 1; }
     printf("  saved %s (%d files: coop5.log, coop_net.csv, the game's console.log, coop_* settings, crash/hang reports)\n", zip, cnt);
     printf("  Send this file to the other player. The addresses in coop5.log are masked; coop_peer.txt is never packed.\n");

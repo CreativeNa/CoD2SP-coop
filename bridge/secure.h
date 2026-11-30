@@ -66,7 +66,7 @@ static int SecSaveAck(const char* ack, unsigned long crc) {
         else break;
         v = (v << 4) | (unsigned long)d;
     }
-    if (!digits) return 0;
+    if (digits == 0 || digits > 8) return 0;
     while (*p == ' ' || *p == '\r' || *p == '\n' || *p == '\t') p++;
     if (*p) return 0;
     return (v == 0 || v == crc) ? 1 : 0;

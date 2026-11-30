@@ -17,7 +17,8 @@ param(
     [string]$Probe = 'net',
     [string[]]$Levels = @(),
     [switch]$SkipBriefing,
-    [switch]$Mod
+    [switch]$Mod,
+    [switch]$Release
 )
 
 $ErrorActionPreference = 'Stop'
@@ -50,7 +51,8 @@ function Build([string]$source, [string]$out, [string]$extra) {
     # A DLL that is currently injected into the game is locked: cl fails with LNK1104, the old
     # binary stays on disk, and this function used to report success because the file existed.
     $before = if (Test-Path $target) { (Get-Item $target).LastWriteTimeUtc } else { [datetime]::MinValue }
-    $cmd = "call `"$vcvars`" >nul && cd /d `"$bridge`" && cl /nologo /MT /O2 /DCOOP_LOCAL_TEST /D_CRT_SECURE_NO_WARNINGS $source /Fe:$out $extra 2>&1"
+    $modeFlag = if ($Release) { '/DNDEBUG' } else { '/DCOOP_LOCAL_TEST' }
+    $cmd = "call `"$vcvars`" >nul && cd /d `"$bridge`" && cl /nologo /MT /O2 $modeFlag /D_CRT_SECURE_NO_WARNINGS $source /Fe:$out $extra 2>&1"
     $out2 = cmd.exe /c $cmd | Out-String
     $after = if (Test-Path $target) { (Get-Item $target).LastWriteTimeUtc } else { [datetime]::MinValue }
     if ($out2 -match '(?m)\berror\b|LNK\d{4}' -or $after -le $before) {

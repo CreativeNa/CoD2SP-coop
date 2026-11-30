@@ -176,6 +176,7 @@ static char g_lastHost[64];                  // the host that last answered us (
 
 // ---- live reload: the d3d9 proxy can stop this copy (CoopStop), free it and load a newer file without a game restart ----
 static volatile LONG g_quit = 0;             // set by CoopStop: every thread leaves its loop
+static volatile LONG g_buildKnown = 0;       // 1 when CoD2SP_s.exe matches Steam CRC or retail 1.3 size
 /* threads now live in bridge_threads.c: a thread that is not registered there is not waited for by CoopStop,
    and the proxy frees the DLL as soon as CoopStop returns 1 (the crash of 2026-11-25). */
 static SOCKET g_udpSock = INVALID_SOCKET;    // the listen socket: closed by CoopStop to wake the blocked recvfrom
@@ -315,13 +316,19 @@ static void LogCap(void) {
    in the game folder switches the masking off (for the developer). */
 static void MaskIps(char* m) {
     char out[400]; size_t o = 0;
-    for (size_t i = 0; m[i] && o < sizeof out - 8; ) {
+    for (size_t i = 0; m[i] && o < sizeof out - 1; ) {
         int prevDigit = i > 0 && ((m[i - 1] >= '0' && m[i - 1] <= '9') || m[i - 1] == '.');
         int a, b, c, d, n = 0;
         if (!prevDigit && m[i] >= '0' && m[i] <= '9' && sscanf(m + i, "%d.%d.%d.%d%n", &a, &b, &c, &d, &n) == 4 && n >= 7 &&
             a >= 0 && a <= 255 && b >= 0 && b <= 255 && c >= 0 && c <= 255 && d >= 0 && d <= 255 && !(m[i + n] >= '0' && m[i + n] <= '9')) {
-            if (a == 127 || a == 0) { memcpy(out + o, m + i, (size_t)n); o += (size_t)n; }
-            else o += (size_t)_snprintf(out + o, sizeof out - o - 4, "%d.%d.x.x", a, b);
+            if (a == 127 || a == 0) {
+                if (o + (size_t)n >= sizeof out) break;
+                memcpy(out + o, m + i, (size_t)n); o += (size_t)n;
+            } else {
+                int w = _snprintf(out + o, sizeof out - o, "%d.%d.x.x", a, b);
+                if (w < 0 || o + (size_t)w >= sizeof out) break;
+                o += (size_t)w;
+            }
             i += (size_t)n;
         } else out[o++] = m[i++];
     }
@@ -1188,17 +1195,26 @@ static DWORD WINAPI UDP(LPVOID p) {
             if (!wasKnown) {
                 EnterCriticalSection(&L);
                 g_peerAddr = src; g_peerKnown = 1; g_peerTok = tok; g_lastSeq = -1;
+                memset(g_kSeen, 0, sizeof g_kSeen); g_kSeenN = 0;
+                memset(g_wSeen, 0, sizeof g_wSeen); g_wSeenN = 0;
+                memset(g_hitSeen, 0, sizeof g_hitSeen); g_hitSeenN = 0;
                 LeaveCriticalSection(&L);
                 LOGF("peer learned: %s (first pose packet)", inet_ntoa(from.sin_addr));
             } else if (peerStale && src == g_peerAddr && tok != g_peerTok) {
                 /* same PC, new process: the old session token is gone, the silence rule allows it */
                 EnterCriticalSection(&L);
                 g_peerTok = tok; g_lastSeq = -1;
+                memset(g_kSeen, 0, sizeof g_kSeen); g_kSeenN = 0;
+                memset(g_wSeen, 0, sizeof g_wSeen); g_wSeenN = 0;
+                memset(g_hitSeen, 0, sizeof g_hitSeen); g_hitSeenN = 0;
                 LeaveCriticalSection(&L);
                 LOGF("peer token renewed for %s (new process, previous peer was silent for %.1f s)", inet_ntoa(from.sin_addr), peerSilent / 1000.0);
             } else if (src != g_peerAddr && peerStale) {
                 EnterCriticalSection(&L);
                 g_peerAddr = src; g_peerTok = tok; g_lastSeq = -1;
+                memset(g_kSeen, 0, sizeof g_kSeen); g_kSeenN = 0;
+                memset(g_wSeen, 0, sizeof g_wSeen); g_wSeenN = 0;
+                memset(g_hitSeen, 0, sizeof g_hitSeen); g_hitSeenN = 0;
                 LeaveCriticalSection(&L);
                 LOGF("peer switched to %s (the previous one was silent for %.1f s)", inet_ntoa(from.sin_addr), peerSilent / 1000.0);
             }
@@ -1763,6 +1779,11 @@ static DWORD WINAPI WORK(LPVOID p) {
 // Instant dvar lookup through the engine's own Dvar_FindVar (0x431260, cdecl (const char*) -> dvar* or 0; ENGINE.md section 3).
 // The call is guarded (SEH) and the result is checked: inside the image range and its name at +0 must match. 0 = not (yet) there.
 static DWORD FastDvar(const char* name) {
+    if (!g_buildKnown) {
+        static volatile LONG warned = 0;
+        if (!InterlockedExchange(&warned, 1)) LOGF("FastDvar disabled on unrecognized CoD2SP_s.exe build");
+        return 0;
+    }
     DWORD r = 0;
     __try { r = (DWORD)(ULONG_PTR)((void* (__cdecl*)(const char*))(ULONG_PTR)0x00431260u)(name); }
     __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
@@ -1793,6 +1814,11 @@ static void CbufAddRaw(const char* text) {
     }
 }
 static int CbufAdd(const char* text) {
+    if (!g_buildKnown) {
+        static volatile LONG warned = 0;
+        if (!InterlockedExchange(&warned, 1)) LOGF("CbufAdd disabled on unrecognized CoD2SP_s.exe build");
+        return 0;
+    }
     __try { CbufAddRaw(text); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
     return 1;
 }
@@ -2768,6 +2794,7 @@ BOOL APIENTRY DllMain(HMODULE m, DWORD r, LPVOID x) {
                 if (gb && fread(gb, 1, sz, gf) == sz) { gcrc = Crc32Buf(gb, sz); gcrcOk = 1; }
                 free(gb); if (gf) fclose(gf);
             }
+            g_buildKnown = ((sz == 662528 && gcrcOk && gcrc == 0xB274602Eul) || (sz == 25980416)) ? 1 : 0;
             const char* gtag = (sz == 662528 && gcrcOk && gcrc == 0xB274602Eul) ? "the Steam build" : (sz == 25980416) ? "size of the retail 1.3 build" : "NOT a build we know: the engine hooks may not apply (see the proxy's 'script hooks' lines)";
             LOGF("=== %s, built %s %s, game exe %lu bytes, crc32 %08lX (%s), pid %lu ===", BRIDGE_VERSION, __DATE__, __TIME__, sz, gcrc, gtag, GetCurrentProcessId());
         }
@@ -3029,8 +3056,12 @@ static void __cdecl H_coop_tank_ang(void)    { TankSt s = TankGet(); E_AddVector
 static void __cdecl H_coop_tank_turret(void) { TankSt s = TankGet(); E_AddVector(s.t); }       /* vector coop_tank_turret(): turret angles (world) */
 static void __cdecl H_coop_tank_fire(void)   { TankSt s = TankGet(); E_AddInt(s.fire); }       /* int coop_tank_fire(): the peer's shot counter */
 static void __cdecl H_coop_tank_age(void)    { TankSt s = TankGet(); E_AddInt(s.tick ? (int)(GetTickCount() - s.tick) : 999999); }   /* int coop_tank_age(): ms since the last report (999999 = never) */
+static void AnimResetBinds(void);
 static void __cdecl H_coop_barrier_begin(void) {        /* coop_barrier_begin(map, skill, delaySeconds): hold the game (console command "pause") until the partner is ready in the same mission, 20 s at most */
     InterlockedExchange(&g_hostFN, 0); InterlockedExchange(&g_replayIdx, -1);   /* a new mission: nothing to replay from the old one */
+    EnterCriticalSection(&L);
+    AnimResetBinds();
+    LeaveCriticalSection(&L);
     int count = *(volatile int*)(ULONG_PTR)E_PARAMCOUNT;
     char mp[48];
     if (count < 3 || !E_GetStringCopy(0, mp, sizeof mp)) return;
@@ -3401,6 +3432,7 @@ static DWORD SlotOf(int ent);                 /* defined with the animation chan
 static DWORD WINAPI FRZTHR(LPVOID p) {
     (void)p;
     while (!g_quit) {   /* a stop request (live reload) must end this thread, or it runs in freed code */
+        EnterCriticalSection(&L);
         LONG n = g_frzN;
         for (LONG k = 0; k < n && k < FRZ_MAX; k++) {
             int ent = g_frzEnt[k];
@@ -3411,7 +3443,8 @@ static DWORD WINAPI FRZTHR(LPVOID p) {
                 DWORD was0 = g_frzSlot[k];
                 LONG last0 = g_frzN - 1;
                 if (last0 > k) { g_frzEnt[k] = g_frzEnt[last0]; g_frzSlot[k] = g_frzSlot[last0]; }
-                InterlockedDecrement(&g_frzN);
+                g_frzN--;
+                n = g_frzN;
                 LOGF("stage5: freeze released for entity %d (its sentient is no longer readable, slot was 0x%08lX)", ent, (unsigned long)was0);
                 k--;
                 continue;
@@ -3420,7 +3453,8 @@ static DWORD WINAPI FRZTHR(LPVOID p) {
                 DWORD was = g_frzSlot[k];
                 LONG last = g_frzN - 1;
                 if (last > k) { g_frzEnt[k] = g_frzEnt[last]; g_frzSlot[k] = g_frzSlot[last]; }
-                InterlockedDecrement(&g_frzN);
+                g_frzN--;
+                n = g_frzN;
                 LOGF("stage5: freeze released for entity %d (it now belongs to another actor: slot 0x%08lX -> 0x%08lX)",
                      ent, (unsigned long)was, (unsigned long)slot);
                 k--;
@@ -3431,8 +3465,10 @@ static DWORD WINAPI FRZTHR(LPVOID p) {
             if (!SC(&v, (void*)(ULONG_PTR)addr, 4)) continue;
             if (v > 0 && v < 0x7FF00000) { int big = 0x7FFFFFF0; SW((void*)(ULONG_PTR)addr, &big, 4); }
         }
+        LeaveCriticalSection(&L);
         Sleep(100);
     }
+    return 0;
 }
 
 /* Stage 5, animation channel: the animation state of an actor lives in its pool slot at +0xD4 and +0x170..0x188
@@ -3443,6 +3479,7 @@ static DWORD WINAPI FRZTHR(LPVOID p) {
 static char g_bindWid[BIND_MAX][44];
 static int g_bindEnt[BIND_MAX];
 static volatile LONG g_bindN = 0;
+static void AnimResetBinds(void) { g_bindN = 0; }
 static DWORD g_bindLast[BIND_MAX][8];
 static DWORD g_bindTick[BIND_MAX];              /* when this actor last had an animation packet (throttle) */
 static volatile LONG g_animSent = 0, g_animThrottled = 0;
@@ -3552,25 +3589,28 @@ static void __cdecl H_coop_freeze(void) {               /* coop_freeze(entityNum
     int ent = E_GetInt(0);
     if (ent < 0 || ent >= 0x800) return;
     int release = (n >= 2 && E_GetInt(1) == 0);
+    EnterCriticalSection(&L);
     if (release) {
         LONG m = g_frzN;
         for (LONG k = 0; k < m && k < FRZ_MAX; k++) if (g_frzEnt[k] == ent) {
             LONG last = m - 1;
             if (last > k) { g_frzEnt[k] = g_frzEnt[last]; g_frzSlot[k] = g_frzSlot[last]; }
-            InterlockedDecrement(&g_frzN);
+            g_frzN--;
             LOGF("stage5: think released for entity %d (its own AI runs again)", ent);
             break;
         }
+        LeaveCriticalSection(&L);
         return;
     }
     LONG i = g_frzN;
-    for (LONG k = 0; k < i && k < FRZ_MAX; k++) if (g_frzEnt[k] == ent) return;
-    if (i < FRZ_MAX) {
+    for (LONG k = 0; k < i && k < FRZ_MAX; k++) if (g_frzEnt[k] == ent) { LeaveCriticalSection(&L); return; }
+    if (i >= 0 && i < FRZ_MAX) {
         g_frzEnt[i] = ent;
         g_frzSlot[i] = SlotOf(ent);
-        InterlockedIncrement(&g_frzN);
+        g_frzN++;
         if (!g_frzThreadUp) { g_frzThreadUp = 1; ThreadsStart(FRZTHR, "freeze", LOGF); }
     } else if (i == FRZ_MAX) LOGF("stage5: freeze list is full, entity %d not frozen", ent);
+    LeaveCriticalSection(&L);
 }
 static void __cdecl H_coop_pop_peer_death(void) { E_AddInt((int)InterlockedExchange(&g_peerDeathFx, 0)); }   /* int coop_pop_peer_death(): 1 once when the partner died: the script kills the local player (the engine then shows its own death screen and reloads the checkpoint) */
 static void __cdecl H_coop_death_started(void) { LOGF("follow: the local player died by the script (the death screen is on); the explicit load of the shared checkpoint follows"); }   /* coop_death_started(): a log line only (the engine's own reload picked a different file in testing, so the explicit load is always made) */

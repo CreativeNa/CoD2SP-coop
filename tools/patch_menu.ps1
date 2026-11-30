@@ -157,12 +157,12 @@ function Invoke-PatchMenu([string]$Game, [string]$Out, [bool]$MainOnly = $false,
     $ver = 'dev'
     $vf = Join-Path $Game 'coop_mod_version.txt'
     if (Test-Path $vf) { $ver = (Get-Content $vf -Raw).Trim() }
-    $verLine = "1.2 | $ver"
-    $cm = [IO.File]::ReadAllText($CoopMenu)
+    $verLine = "1.3 | $ver"
+    $cm = [IO.File]::ReadAllText($CoopMenu, $script:L1)
     $cm = $cm.Replace('__COOPVER__', $verLine)
     [IO.File]::WriteAllText((Join-Path $ui 'coop.menu'), $cm, $script:L1)
     $mmPath = Join-Path $ui 'main.menu'
-    $mm = [IO.File]::ReadAllText($mmPath)
+    $mm = [IO.File]::ReadAllText($mmPath, $script:L1)
     $mm = $mm.Replace('setdvar ui_version_show "1";', 'setdvar ui_version_show "0";')
     $verItem = "`t`titemDef`n`t`t{`n`t`t`tname `"coop_verline`"`n`t`t`trect 590 470 155 12`n`t`t`ttype ITEM_TYPE_TEXT`n`t`t`ttext `"$verLine`"`n`t`t`ttextscale .22`n`t`t`ttextstyle ITEM_TEXTSTYLE_SHADOWED`n`t`t`ttextalign 2`n`t`t`ttextalignx 155`n`t`t`ttextaligny 10`n`t`t`tforecolor .7 .7 .65 1`n`t`t`tdecoration`n`t`t`tvisible 1`n`t`t}`n"
     # it must go into main_text: that is the menu that draws the list, and it is loaded after "main", so anything

@@ -4234,7 +4234,7 @@ $emA = [regex]::Match($em, '(?s)getNextMissionIndex\s*\(\s*missionIndex\s*\)\s*\
 $emB = [regex]::Match($em, '(?s)getNextLevelIndex\s*\(\s*\)\s*\{')
 if (RequirePatch ($emA.Success -and $emB.Success -and $emB.Index -gt $emA.Index) "maps/_endmission.gsc: getNextMissionIndex / getNextLevelIndex not found (the next mission would be chosen by each PC's profile)") {
     $em = $em.Insert($emB.Index + $emB.Length, "`n`tif ( coop_link_active() )`n`t`treturn ( 0 );")
-    $em = $em.Insert($emA.Index + $emA.Length, "`n`tif ( coop_link_active() )`n`t`treturn ( missionIndex + 1 );")
+    $em = $em.Insert($emA.Index + $emA.Length, "`n`tif ( coop_link_active() && ( missionIndex + 1 ) < level.missionSettings.size )`n`t`treturn ( missionIndex + 1 );")
     $entries['_endmission'] = $em
 }
 Write-Host ("levels in the mod: " + ($entries.Keys -join ' '))
@@ -4402,16 +4402,22 @@ if ($over.Count) {
     throw ("an animation tree is over the limit of {0} names (the engine refuses a dynamic tree above 32 and the puppet goes to T-pose): {1}" -f $budget, ($over -join ', '))
 }
 
-Write-Iwd $iwdPath $entries
+try {
+    Write-Iwd $iwdPath $entries
 
-$mainIwd = Join-Path $TestDir "main\zz_coop$Suffix.iwd"
-New-Item -ItemType Directory -Force -Path (Split-Path $mainIwd) | Out-Null   # the installer builds into a fresh folder
-if (Test-Path $mainIwd) {
-    try { Remove-Item $mainIwd -Force }
-    catch { Write-Warning "cannot replace $mainIwd (the game holds it open); build with a new -Suffix instead" }
+    $mainIwd = Join-Path $TestDir "main\zz_coop$Suffix.iwd"
+    New-Item -ItemType Directory -Force -Path (Split-Path $mainIwd) | Out-Null   # the installer builds into a fresh folder
+    if (Test-Path $mainIwd) {
+        try { Remove-Item $mainIwd -Force }
+        catch {
+            Write-Warning "cannot replace $mainIwd (the game holds it open); build with a new -Suffix instead"
+            throw
+        }
+    }
+    Write-Iwd $mainIwd $entries
+} finally {
+    if ($script:ExtraDir) { Remove-Item $script:ExtraDir -Recurse -Force -ErrorAction SilentlyContinue }   # the scratch menu files
 }
-Write-Iwd $mainIwd $entries
-if ($script:ExtraDir) { Remove-Item $script:ExtraDir -Recurse -Force -ErrorAction SilentlyContinue }   # the scratch menu files
 
 $sha = (Get-FileHash $iwdPath -Algorithm SHA256).Hash
 Write-Host "mod iwd: $iwdPath"

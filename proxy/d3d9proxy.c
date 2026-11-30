@@ -91,13 +91,19 @@ static void RemoveStaleCopies(void) {
     FindClose(h);
 }
 
+static SRWLOCK g_stubLock = SRWLOCK_INIT;
+static void ClearStubsLocked(void);
+
 // stop the running copy and free it. 1 = freed (or nothing was loaded), 0 = it did not stop: leave it loaded
 static int UnloadLive(void) {
     if (!g_bridge) return 1;
     PFN_STOP stop = (PFN_STOP)GetProcAddress(g_bridge, "CoopStop");
     if (!stop) { PLog("the loaded bridge has no CoopStop (an older version): it cannot be reloaded, restart the game"); return 0; }
     if (!stop()) { PLog("the loaded bridge did not stop in time: keeping it, restart the game to load the new file"); return 0; }
+    AcquireSRWLockExclusive(&g_stubLock);
+    ClearStubsLocked();
     FreeLibrary(g_bridge); g_bridge = NULL;
+    ReleaseSRWLockExclusive(&g_stubLock);
     if (g_livePath[0]) { DeleteFileA(g_livePath); g_livePath[0] = 0; }
     return 1;
 }
@@ -113,32 +119,40 @@ static volatile LONG g_inCrash = 0;
 
 static HANDLE ReportOpen(const char* kind) {
     char p[MAX_PATH]; SYSTEMTIME t; GetLocalTime(&t);
-    wsprintfA(p, "%scoop_%s_%04d%02d%02d-%02d%02d%02d.txt", g_dir, kind, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    _snprintf(p, sizeof p - 1, "%scoop_%s_%04d%02d%02d-%02d%02d%02d.txt", g_dir, kind, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    p[sizeof p - 1] = 0;
     return CreateFileA(p, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 }
 static void Out(HANDLE f, const char* fmt, ...) {
     char b[600]; va_list a; DWORD w;
-    va_start(a, fmt); int n = wvsprintfA(b, fmt, a); va_end(a);
+    va_start(a, fmt); int n = _vsnprintf(b, sizeof b - 1, fmt, a); va_end(a);
+    b[sizeof b - 1] = 0;
+    if (n < 0 || n >= (int)sizeof b - 1) n = (int)strlen(b);
     if (n > 0) WriteFile(f, b, (DWORD)n, &w, NULL);
 }
 // "name.dll+0xOFFSET" for an address inside a loaded module, otherwise the bare address
-static void Where(DWORD addr, char* out) {
+static void Where(DWORD addr, char* out, size_t outCap) {
     MEMORY_BASIC_INFORMATION mbi;
+    if (!outCap) return;
     out[0] = 0;
     if (VirtualQuery((void*)addr, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT && mbi.AllocationBase) {
         char path[MAX_PATH];
         if (GetModuleFileNameA((HMODULE)mbi.AllocationBase, path, MAX_PATH)) {
             const char* b = strrchr(path, '\\'); b = b ? b + 1 : path;
-            wsprintfA(out, "%s+0x%X", b, addr - (DWORD)(ULONG_PTR)mbi.AllocationBase);
+            _snprintf(out, outCap - 1, "%s+0x%X", b, addr - (DWORD)(ULONG_PTR)mbi.AllocationBase);
+            out[outCap - 1] = 0;
             return;
         }
     }
-    wsprintfA(out, "0x%08X", addr);
+    _snprintf(out, outCap - 1, "0x%08X", addr);
+    out[outCap - 1] = 0;
 }
 static int Readable(DWORD addr, DWORD len) {
     MEMORY_BASIC_INFORMATION mbi;
+    if (addr + len < addr) return 0;
     if (!VirtualQuery((void*)addr, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return 0;
-    return addr + len <= (DWORD)(ULONG_PTR)mbi.BaseAddress + mbi.RegionSize;
+    if (mbi.RegionSize < len) return 0;
+    return (addr - (DWORD)(ULONG_PTR)mbi.BaseAddress) <= (mbi.RegionSize - len);
 }
 static int ExecAddr(DWORD addr) {
     MEMORY_BASIC_INFORMATION mbi;
@@ -160,14 +174,14 @@ static void WriteStack(HANDLE f, DWORD ebp, DWORD esp, const DWORD* words, int n
     DWORD cur = ebp;
     for (int i = 0; i < 24 && cur && !(cur & 3) && Readable(cur, 8); i++) {
         DWORD next = *(DWORD*)(ULONG_PTR)cur, ret = *(DWORD*)(ULONG_PTR)(cur + 4);
-        Where(ret, w); Out(f, "  #%d  %s\r\n", i, w);
+        Where(ret, w, sizeof w); Out(f, "  #%d  %s\r\n", i, w);
         if (next <= cur) break;
         cur = next;
     }
     Out(f, "\r\nStack scan (words at ESP that point into executable code; the nearest are the likeliest callers):\r\n");
     int shown = 0;
     for (int i = 0; i < n && shown < 40; i++) {
-        if (words[i] > 0x10000 && ExecAddr(words[i])) { Where(words[i], w); Out(f, "  [esp+0x%X]  %s\r\n", i * 4, w); shown++; }
+        if (words[i] > 0x10000 && ExecAddr(words[i])) { Where(words[i], w, sizeof w); Out(f, "  [esp+0x%X]  %s\r\n", i * 4, w); shown++; }
     }
     if (!shown) Out(f, "  (nothing found)\r\n");
 }
@@ -194,7 +208,7 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
             char w[160];
             Out(f, "CoD2 co-op crash report\r\nThe game process hit an unhandled exception.\r\n\r\n");
             Out(f, "Exception: 0x%08X %s\r\n", er->ExceptionCode, ExcName(er->ExceptionCode));
-            Where((DWORD)(ULONG_PTR)er->ExceptionAddress, w); Out(f, "At:        %s\r\n", w);
+            Where((DWORD)(ULONG_PTR)er->ExceptionAddress, w, sizeof w); Out(f, "At:        %s\r\n", w);
             if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2)
                 Out(f, "Access:    %s address 0x%08X\r\n", er->ExceptionInformation[0] == 0 ? "READ of" : (er->ExceptionInformation[0] == 1 ? "WRITE to" : "EXECUTE at"), (DWORD)er->ExceptionInformation[1]);
 #ifdef _M_IX86
@@ -235,14 +249,18 @@ static void KeepCrashFilter(void) {
 
 static CoopFunctionImpl g_fimpl[NSTUB];
 static CoopMethodImpl g_mimpl[NSTUB];
+static void ClearStubsLocked(void) {
+    memset(g_fimpl, 0, sizeof g_fimpl);
+    memset(g_mimpl, 0, sizeof g_mimpl);
+}
 static char g_fname[NSTUB][48], g_mname[NSTUB][48];
 static int g_fcount = 0, g_mcount = 0;
 static int g_hooksOk = 0;
 
 #define STUBS(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(24) X(25) X(26) X(27) X(28) X(29) X(30) X(31) X(32) X(33) X(34) X(35) X(36) X(37) X(38) X(39) X(40) X(41) X(42) X(43) X(44) X(45) X(46) X(47) \
                        X(48) X(49) X(50) X(51) X(52) X(53) X(54) X(55) X(56) X(57) X(58) X(59) X(60) X(61) X(62) X(63)
-#define DEF_FSTUB(n) static void __cdecl SF##n(void) { CoopFunctionImpl f = g_fimpl[n]; if (f) f(); }
-#define DEF_MSTUB(n) static void __cdecl SM##n(unsigned self) { CoopMethodImpl m = g_mimpl[n]; if (m) m(self); }
+#define DEF_FSTUB(n) static void __cdecl SF##n(void) { AcquireSRWLockShared(&g_stubLock); { CoopFunctionImpl f = g_fimpl[n]; if (f) f(); } ReleaseSRWLockShared(&g_stubLock); }
+#define DEF_MSTUB(n) static void __cdecl SM##n(unsigned self) { AcquireSRWLockShared(&g_stubLock); { CoopMethodImpl m = g_mimpl[n]; if (m) m(self); } ReleaseSRWLockShared(&g_stubLock); }
 #define REF_F(n) SF##n,
 #define REF_M(n) SM##n,
 STUBS(DEF_FSTUB)
@@ -251,35 +269,61 @@ static void* const g_fstub[NSTUB] = { STUBS(REF_F) };
 static void* const g_mstub[NSTUB] = { STUBS(REF_M) };
 
 static int __cdecl ApiRegisterFunction(const char* name, CoopFunctionImpl impl) {
+    AcquireSRWLockExclusive(&g_stubLock);
     int i;
     for (i = 0; i < g_fcount; i++) if (!_stricmp(g_fname[i], name)) break;
-    if (i == g_fcount) { if (g_fcount >= NSTUB) return 0; strncpy(g_fname[i], name, sizeof g_fname[i] - 1); g_fcount++; }
-    g_fimpl[i] = impl;                    /* a name registered before keeps its stub: scripts compiled earlier still reach it */
+    if (i == g_fcount) {
+        if (g_fcount >= NSTUB) { ReleaseSRWLockExclusive(&g_stubLock); return 0; }
+        strncpy(g_fname[i], name, sizeof g_fname[i] - 1);
+        g_fname[i][sizeof g_fname[i] - 1] = 0;
+        g_fimpl[i] = impl;
+        g_fcount++;
+    } else {
+        g_fimpl[i] = impl;                    /* a name registered before keeps its stub: scripts compiled earlier still reach it */
+    }
+    ReleaseSRWLockExclusive(&g_stubLock);
     return 1;
 }
 static int __cdecl ApiRegisterMethod(const char* name, CoopMethodImpl impl) {
+    AcquireSRWLockExclusive(&g_stubLock);
     int i;
     for (i = 0; i < g_mcount; i++) if (!_stricmp(g_mname[i], name)) break;
-    if (i == g_mcount) { if (g_mcount >= NSTUB) return 0; strncpy(g_mname[i], name, sizeof g_mname[i] - 1); g_mcount++; }
-    g_mimpl[i] = impl;
+    if (i == g_mcount) {
+        if (g_mcount >= NSTUB) { ReleaseSRWLockExclusive(&g_stubLock); return 0; }
+        strncpy(g_mname[i], name, sizeof g_mname[i] - 1);
+        g_mname[i][sizeof g_mname[i] - 1] = 0;
+        g_mimpl[i] = impl;
+        g_mcount++;
+    } else {
+        g_mimpl[i] = impl;
+    }
+    ReleaseSRWLockExclusive(&g_stubLock);
     return 1;
 }
 static void __cdecl ApiUnregisterAll(void) {
+    AcquireSRWLockExclusive(&g_stubLock);
     memset(g_fimpl, 0, sizeof g_fimpl);   /* the stubs stay; with no implementation they do nothing (the script gets 'undefined') */
     memset(g_mimpl, 0, sizeof g_mimpl);
+    ReleaseSRWLockExclusive(&g_stubLock);
 }
 static CoopApi g_api = { 1, 0, ApiRegisterFunction, ApiRegisterMethod, ApiUnregisterAll };
 
 /* lookup tails: called only when the engine's own lookup found nothing */
 static void* OurFunction(const char** pName, int* pDev) {
+    void* res = 0;
+    AcquireSRWLockShared(&g_stubLock);
     for (int i = 0; i < g_fcount; i++)
-        if (!_stricmp(*pName, g_fname[i])) { *pName = g_fname[i]; *pDev = 0; return g_fstub[i]; }
-    return 0;
+        if (!_stricmp(*pName, g_fname[i])) { *pName = g_fname[i]; *pDev = 0; res = g_fstub[i]; break; }
+    ReleaseSRWLockShared(&g_stubLock);
+    return res;
 }
 static void* __cdecl OurMethod(const char** pName, int* pDev) {
+    void* res = 0;
+    AcquireSRWLockShared(&g_stubLock);
     for (int i = 0; i < g_mcount; i++)
-        if (!_stricmp(*pName, g_mname[i])) { *pName = g_mname[i]; *pDev = 0; return g_mstub[i]; }
-    return 0;
+        if (!_stricmp(*pName, g_mname[i])) { *pName = g_mname[i]; *pDev = 0; res = g_mstub[i]; break; }
+    ReleaseSRWLockShared(&g_stubLock);
+    return res;
 }
 
 /* function lookup: plain cdecl (const char** pName, int* pDevFlag) -> handler or 0 */
@@ -389,7 +433,7 @@ static void HangWatch(HWND* hwnd, DWORD* since, int* reported) {
     Out(f, "(A long level load can look like this too; one report is written per hang.)\r\n");
 #ifdef _M_IX86
     if (haveCtx) {
-        char w[160]; Where(c.Eip, w);
+        char w[160]; Where(c.Eip, w, sizeof w);
         Out(f, "\r\nUI thread (id %u) stopped at %s\r\n", tid, w);
         Out(f, "Registers: EIP=%08X ESP=%08X EBP=%08X\r\n", c.Eip, c.Esp, c.Ebp);
         WriteStack(f, c.Ebp, c.Esp, words, n);

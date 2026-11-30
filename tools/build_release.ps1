@@ -13,7 +13,12 @@ $out = Join-Path $root 'dist\release'
 $version = (Select-String -Path (Join-Path $root 'launcher\cod2coop.c') -Pattern '#define VERSION "([^"]+)"').Matches[0].Groups[1].Value
 
 # 1. bridge
-& powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build.ps1') | Select-String 'built'
+$buildOut = & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build.ps1') -Release
+if ($LASTEXITCODE -ne 0) {
+    if ($buildOut) { $buildOut | Out-Host }
+    throw "bridge release build failed (exit $LASTEXITCODE)"
+}
+$buildOut | Select-String 'built'
 $dll = Join-Path $root 'bridge\cod2net5.dll'
 if (-not (Test-Path $dll)) { throw "bridge DLL missing" }
 
