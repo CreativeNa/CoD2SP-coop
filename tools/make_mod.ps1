@@ -2070,6 +2070,11 @@ coop_pose_move()
                 else
                     t = 300;
             }
+            else if (ty == 5 && coop_p2_ready())
+            {
+                self coop_p2_set(13);
+                t = 6000;
+            }
             busyuntil = gettime() + t;
             if (ty == 4) reloadfree = busyuntil;   // the reload clip plays until then: a key press must not restart it
             cur = -1;
@@ -4851,6 +4856,8 @@ play(ent, id)
         ent setflaggedanimknobrestart("coop_p2", %pronemg42gunner_aim_forward_level, 1, 0.2, 1);
     else if (id == 12)
         ent setflaggedanimknobrestart("coop_p2", %pronemg42gunner_fire_forward_level, 1, 0.05, 1);
+    else if (id == 13)
+        ent setflaggedanimknobrestart("coop_p2", %death_stand_dropinplace, 1, 0.1, 1);
 }
 
 length(id)
