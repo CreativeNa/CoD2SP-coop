@@ -2708,7 +2708,7 @@ static DWORD WINAPI WIN(LPVOID p) {
             else if (gw && GetForegroundWindow() == gw) {
                 int run = 0; DvarInt("sv_running", &run);
                 char base[MAX_PATH], cp[MAX_PATH];
-                if (g_mode != 2) LOGF("resync: F7 pressed, but this PC is not the guest: nothing to do");
+                if (g_mode != 2) { /* guest-only key: ignore silently on host to avoid log spam */ }
                 else if (!run) LOGF("resync: F7 pressed, but no mission is running here");
                 else if (!SaveBase(base, sizeof base)) LOGF("resync: F7 pressed, the save folder is unknown");
                 else {

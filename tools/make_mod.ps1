@@ -1175,7 +1175,10 @@ coop_fake_grenade(name, st, vel)
             {
                 rest = 1;
                 v = (0, 0, 0);
+                ent.origin = pos;
+                ent.angles = (0, ent.angles[1], 90);
                 coop_dbg("COOPG " + name + " at rest after " + t + " s at " + pos + " angles " + ent.angles);
+                continue;
             }
         }
         else
