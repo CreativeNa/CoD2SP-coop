@@ -1215,6 +1215,20 @@ coop_fake_grenade(name, st, vel)
         else if (isdefined(level.coop_fx_rifle))
             playfx(level.coop_fx_rifle, pos, (0, 0, 1));
         earthquake(0.25, 0.6, pos, 400);
+        if (isdefined(level.player) && isalive(level.player))
+        {
+            gd = distance(pos, level.player.origin);
+            if (gd < 256)
+            {
+                gt = bullettrace(pos + (0, 0, 8), level.player.origin + (0, 0, 32), false, undefined);
+                if (gt["fraction"] >= 0.95)
+                {
+                    dmg = int(200 - (gd / 256) * 175);
+                    if (dmg > 0)
+                        level.player doDamage(dmg, pos);
+                }
+            }
+        }
         ai = getaiarray("axis");
         for (i = 0; i < ai.size; i++)
         {
