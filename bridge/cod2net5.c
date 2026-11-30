@@ -2161,7 +2161,7 @@ static void ApplyBorderless(int on) {
         /* the whole monitor: D3D stretches the back buffer over the client area, so no strip is left */
         int cw = mi.rcMonitor.right - mi.rcMonitor.left, ch = mi.rcMonitor.bottom - mi.rcMonitor.top;
         int x = mi.rcMonitor.left, y = mi.rcMonitor.top;
-        SetWindowLongA(h, GWL_STYLE, (st & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU)) | WS_POPUP | WS_VISIBLE);
+        SetWindowLongA(h, GWL_STYLE, (st & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_BORDER | WS_DLGFRAME)) | WS_POPUP | WS_VISIBLE);
         SetWindowLongA(h, GWL_EXSTYLE, ex & ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE));
         SetWindowPos(h, HWND_NOTOPMOST, x, y, cw, ch, SWP_FRAMECHANGED | SWP_SHOWWINDOW);   /* no TOPMOST: clean Alt-Tab without flicker */
     } else {
@@ -2814,6 +2814,11 @@ static DWORD WINAPI WIN(LPVOID p) {
             if (!h || IsIconic(h)) continue;
             if (!strcmp(want, "on") || *applied) ApplyBorderless(!strcmp(want, "on"));
             strcpy(applied, want);
+        } else if (!strcmp(want, "on") && tick % 5 == 0) {
+            HWND h = NULL; EnumWindows(FindWnd, (LPARAM)&h);
+            if (h && !IsIconic(h) && (GetWindowLongA(h, GWL_STYLE) & (WS_CAPTION | WS_THICKFRAME))) {
+                ApplyBorderless(1);
+            }
         }
     }
 }
