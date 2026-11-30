@@ -1242,6 +1242,7 @@ coop_chan_publish()
     thread coop_world_auto_fix();
     thread coop_world_prune();
     thread coop_manual_save();
+    thread coop_compass_partner();
     thread coop_world_recv();
     thread coop_friendly_fire_watch();
     thread coop_probe_scan();
@@ -2346,6 +2347,7 @@ coop_char_kind()
 
 coop_precache_character()
 {
+    precacheShader("objective_friendly");
     k = coop_char_kind();
     if (k == "american")
         character\american_ranger_normandy::precache();
@@ -3624,6 +3626,43 @@ coop_world_request()
     if (!coop_is_guest() || coop_peer_solo())
         return;
     coop_world_ask();
+}
+
+coop_compass_partner()
+{
+    while (!isdefined(level.player))
+        wait 0.2;
+    wait 0.5;
+    added = 0;
+    vis = 0;
+    for (;;)
+    {
+        wait 0.15;
+        if (coop_link_active() && isdefined(level.coop_puppet_origin))
+        {
+            if (!added)
+            {
+                objective_add(15, "current", "", level.coop_puppet_origin);
+                objective_icon(15, "objective_friendly");
+                added = 1;
+                vis = 1;
+            }
+            else
+            {
+                if (!vis)
+                {
+                    objective_state(15, "current");
+                    vis = 1;
+                }
+                objective_position(15, level.coop_puppet_origin);
+            }
+        }
+        else if (added && vis)
+        {
+            objective_state(15, "invisible");
+            vis = 0;
+        }
+    }
 }
 
 coop_manual_save()
