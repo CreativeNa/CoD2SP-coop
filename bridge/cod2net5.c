@@ -1950,12 +1950,12 @@ static void MissionFollow(int tick) {
         }
     }
     if (g_deathPending && tick % 5 == 0) {                       /* either side: the peer died, so both continue from the last checkpoint */
-        static LONG lastDeath = 0; LONG now = (LONG)GetTickCount(); int run = 0;
+        static DWORD lastDeath = 0; DWORD now = GetTickCount(); int run = 0;
         g_deathPending = 0;
         DvarInt("sv_running", &run);
         if (SoloMirror()) { LOGF("follow: the peer died: solo test (the peer is this game), the game reloads itself, nothing to do"); return; }
-        if (_stricmp(g_follow, "off") && run && now - lastDeath > 6000) {
-            lastDeath = now;
+        if (_stricmp(g_follow, "off") && run && (!lastDeath || (DWORD)(now - lastDeath) > 6000)) {
+            lastDeath = now ? now : 1;
             {   /* explicit: the guest loads coopshared (the host's checkpoint), the host its newest checkpoint; loadgame_continue read a different file */
                 char cmd[160] = "loadgame_continue" ; char why[120];
                 if (g_curLoadName[0]) _snprintf(cmd, sizeof cmd, "loadgame autosave/%s", g_curLoadName);
