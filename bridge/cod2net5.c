@@ -2137,11 +2137,11 @@ static void ApplyBorderless(int on) {
     if (on) {
         static int fsSwitched = 0;
         int fs = 0, run = 0;
-        if (!fsSwitched && DvarInt("r_fullscreen", &fs) && fs != 0) {
+        if (!fsSwitched && !(st & WS_CAPTION) && DvarInt("r_fullscreen", &fs) && fs != 0) {
             DvarInt("sv_running", &run);
             if (!run) {
                 fsSwitched = 1;
-                if (CbufAdd("set r_fullscreen 0; vid_restart\n")) {
+                if (CbufAdd("seta r_fullscreen 0; vid_restart\n")) {
                     LOGF("window: switching r_fullscreen 1 -> 0 (vid_restart) for flicker-free borderless");
                     return;
                 }
@@ -2715,6 +2715,20 @@ static DWORD WINAPI WIN(LPVOID p) {
                 }
             }
         } else if (!(GetAsyncKeyState(VK_F7) & 0x8000)) g_f7Down = 0;
+        {   /* Alt+F4: clean exit when the game window is in front (the engine swallows Alt+F4 in borderless/fullscreen) */
+            static int altF4Down = 0;
+            SHORT f4 = GetAsyncKeyState(VK_F4);
+            int alt = (GetAsyncKeyState(VK_MENU) & 0x8001) != 0;
+            if (alt && (f4 & 0x8001) && !altF4Down) {
+                altF4Down = 1;
+                HWND gw = NULL; EnumWindows(FindWnd, (LPARAM)&gw);
+                if (gw && GetForegroundWindow() == gw) {
+                    LOGF("window: Alt+F4 pressed, quitting cleanly");
+                    CbufAdd("quit\n");
+                    PostMessageA(gw, WM_CLOSE, 0, 0);
+                }
+            } else if (!(f4 & 0x8000)) altF4Down = 0;
+        }
         for (int qi = 0; qi < 2; qi++) {                                  /* guest: after the load, ask the host to send the keys it sent after that checkpoint */
             if (g_qAt[qi] && (LONG)(GetTickCount() - g_qAt[qi]) >= 0) {
                 g_qAt[qi] = 0;
