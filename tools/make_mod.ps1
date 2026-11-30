@@ -1239,7 +1239,11 @@ coop_chan_publish()
         level.coop_went = [];
     r = coop_ping(7777);
     thread coop_enemy_watch();
+    thread coop_world_auto_fix();
+    thread coop_world_prune();
+    thread coop_manual_save();
     thread coop_world_recv();
+    thread coop_friendly_fire_watch();
     thread coop_probe_scan();
     thread coop_probe_slots();
     thread coop_world_dump();
@@ -3291,8 +3295,43 @@ coop_world_hit_apply(w, dmg)
 
 coop_world_pos_on()
 {
-    // Positions of axis actors, the coarse body sync. OPT-IN ("coop_world_pos on" on both PCs): it is the newest and least proven part.
+    // Positions of axis actors: the body sync. ON by default - the owner plays without a console, so a switch that has to be
+    // typed in by hand is a switch that never gets typed. "set coop_world_pos off" still disables it for an A/B test.
+    if (getcvar("coop_world_pos") == "off")
+        return 0;
+    return 1;
+}
+
+coop_world_auto_fix()
+{
+    // The owner plays without a console: a switch that has to be typed in by hand is a switch that never gets typed, and a stale
+    // "seta coop_world_pos off" left by an earlier test round would silently kill the whole body sync. So unless an explicit manual
+    // marker is present, the enemy-sync switches are set to the intended defaults at level start.
+    //   set coop_world_manual on   -> keep whatever the config says (that is the A/B mode for a two-PC comparison)
+    if (getcvar("coop_world_manual") == "on")
+    {
+        coop_dbg("COOPW manual mode: the switches are taken from the config as they are");
+        return;
+    }
     if (getcvar("coop_world_pos") != "on")
+    {
+        coop_dbg("COOPW coop_world_pos was [" + getcvar("coop_world_pos") + "] - set to on (the default)");
+        setcvar("coop_world_pos", "on");
+    }
+    if (getcvar("coop_world_hybrid") != "on")
+    {
+        coop_dbg("COOPW coop_world_hybrid was [" + getcvar("coop_world_hybrid") + "] - set to on (the default)");
+        setcvar("coop_world_hybrid", "on");
+    }
+    coop_dbg("COOPW switches: pos=" + getcvar("coop_world_pos") + " hybrid=" + getcvar("coop_world_hybrid") + " freeze=" + getcvar("coop_world_freeze") + " fire=" + getcvar("coop_world_fire") + " anim=" + getcvar("coop_world_anim"));
+}
+
+coop_world_hybrid_on()
+{
+    // Hybrid body sync (the default): the guest's AI keeps thinking, but its goal is the host's position (setgoalpos), so the
+    // body walks to the same place and the animations/decisions stay local. "coop_world_hybrid off" brings back the frozen
+    // mode (host-authoritative bodies, coop_world_freeze).
+    if (getcvar("coop_world_hybrid") == "off")
         return 0;
     return 1;
 }
@@ -3301,6 +3340,9 @@ coop_world_fire_on()
 {
     // Enemy fire, host side: the guest's copies of the enemies are frozen and never shoot, so the host decides which of its
     // enemies has the guest's player in sight and reports the damage (PH). OPT-IN: "coop_world_fire on" on the host.
+    // Hybrid mode: the guest's enemies think and shoot on their own, so this channel would double the damage: off.
+    if (coop_world_hybrid_on())
+        return 0;
     if (getcvar("coop_world_fire") != "on")
         return 0;
     return 1;
@@ -3368,6 +3410,52 @@ coop_player_hit_apply(w, dmg)
     level.player dodamage(dmg, org);
     coop_dbg("COOPHIT applied: " + w + " dmg=" + dmg + " health=" + level.player.health);
 }
+coop_friendly_fire_watch()
+{
+    // Friendly fire is a shared failure: an ally hit by the local player fails the mission on BOTH PCs. The stock
+    // maps\_utility::missionFailedWrapper() is already patched to tell the partner (coop_mission_failed -> "coop_missionfailed"),
+    // and the partner then reloads the same shared checkpoint. "coop_friendlyfire off" disables the rule.
+    if (getcvar("coop_friendlyfire") == "off")
+        return;
+    while (!isdefined(level.player))
+        wait 0.1;
+    for (;;)
+    {
+        wait 0.5;
+        allies = getaiarray("allies");
+        for (i = 0; i < allies.size; i++)
+        {
+            e = allies[i];
+            if (!isdefined(e) || isdefined(e.coop_ff_watched))
+                continue;
+            e.coop_ff_watched = 1;
+            e thread coop_friendly_fire_one();
+        }
+    }
+}
+
+coop_friendly_fire_one()
+{
+    // wait for the first damage that came from the local player; the engine gives the attacker with the notification
+    for (;;)
+    {
+        self waittill("damage", amount, attacker);
+        if (isdefined(self.coop_ff_done))
+            return;
+        if (!isdefined(attacker) || attacker != level.player)
+            continue;
+        if (isdefined(level.missionfailed) && level.missionfailed)
+            return;
+        if (isdefined(level.coop_ff_lock))
+            return;                       /* one failure per life: two allies hit in the same frame are one event */
+        level.coop_ff_lock = 1;
+        self.coop_ff_done = 1;
+        coop_log("COOPFF an ally was hit by the local player: the mission fails on both PCs (shared checkpoint)");
+        maps\_utility::missionFailedWrapper();
+        return;
+    }
+}
+
 coop_world_pos_apply(w, org, yaw)
 {
     // The host says where this actor stands. Correct the local copy only when it has drifted far enough to be noticed, and use the engine's own
@@ -3381,6 +3469,16 @@ coop_world_pos_apply(w, org, yaw)
         e = level.coop_went[w];
     if (!isdefined(e) && coop_world_pos_on() && coop_is_guest())
     {
+        // Negative cache: an id that has no local actor is retried at most every 2 s. Without it every packet of that actor
+        // re-ran the whole nearest-actor search (2817 attempts for 57 ids in the first two-PC run) and flooded the log.
+        nowb = gettime();
+        if (!isdefined(level.coop_wbfail))
+            level.coop_wbfail = [];
+        retry = 1;
+        if (isdefined(level.coop_wbfail[w]) && nowb - int(level.coop_wbfail[w]) < 2000)
+            retry = 0;
+        if (!retry)
+            return;
         coop_dbg("COOPW unknown id, trying to bind: " + w);
         // unknown id: bind it to our own actor of the same kind nearest to the host's position (see coop_world_bind_near)
         e = coop_world_bind_near(w, org);
@@ -3391,6 +3489,8 @@ coop_world_pos_apply(w, org, yaw)
             coop_bind_wid(w, e getentitynumber());
             coop_dbg("COOPW bound by position: " + w + " -> ent " + (e getentitynumber()));
         }
+        else
+            level.coop_wbfail[w] = nowb;
     }
     if (!isdefined(e) || !isalive(e) || !isdefined(e.origin))
         return;
@@ -3406,6 +3506,53 @@ coop_world_pos_apply(w, org, yaw)
     }
     if (d < 24 && dy < 15 && dy > -15)
         return;
+    if (coop_world_hybrid_on() && isai(e))
+    {
+        // Hybrid: do not move the body directly. The local AI is told where to walk (setgoalpos) and at most every 400 ms, so it
+        // paths and animates on its own; the target stays the local player, so it fights instead of standing. A hard teleport is
+        // kept only for the case where the goal cannot close the gap (stuck in geometry/vehicle).
+        now = gettime();
+        if (d > 400)
+        {
+            e teleport(org, (0, yaw, 0));
+            coop_dbg("COOPW hybrid teleport: " + w + " d=" + int(d));
+            return;
+        }
+        // Stuck detection: a body that has not come closer for 1.5 s (blocked by geometry, or the pathing gave up) is put in
+        // place directly instead of being asked again and again. This is what kept the copies drifting apart in the first
+        // two-PC run.
+        // A body is only "stuck" when it has not MOVED AT ALL for 2 s while the goal is still far: measuring the distance to the
+        // goal gave false positives (72 teleports in 2.6 minutes) because a body that walks around an obstacle moves but does not get
+        // closer for a moment. Now the body's own movement is what matters.
+        if (!isdefined(e.coop_borig) || distance(e.coop_borig, e.origin) > 10)
+        {
+            e.coop_borig = e.origin;
+            e.coop_bt = now;
+        }
+        else if (d > 150 && now - int(e.coop_bt) > 2000)
+        {
+            e teleport(org, (0, yaw, 0));
+            e.coop_borig = org;
+            e.coop_bt = now;
+            coop_dbg("COOPW hybrid unstuck teleport: " + w + " d=" + int(d));
+            return;
+        }
+        if (!isdefined(e.coop_gt) || now - int(e.coop_gt) >= 200)
+        {
+            e setgoalpos(org);
+            if (!isdefined(e.coop_tgt))
+            {
+                // setgoalpos only: the engine accepts settargetentity for turrets ("entity type ... is not a turret" otherwise)
+                // and that runtime error stops the whole receive thread, so every later position/death/damage packet is lost.
+                // The actor already picks the local player as its target on its own; the hybrid mode only steers walking.
+                e.goalradius = 48;
+                e.coop_tgt = 1;
+            }
+            e.coop_gt = now;
+            coop_dbg("COOPW hybrid goal: " + w + " d=" + int(d) + " dy=" + dy);
+        }
+        return;
+    }
     if (d > 300)
         e teleport(org, (0, yaw, 0));
     else
@@ -3458,6 +3605,116 @@ coop_world_request()
     coop_world_ask();
 }
 
+coop_manual_save()
+{
+    // F5: save the game now. The campaign has no manual save, but the stock scripts save themselves through savegamenocommit +
+    // commitsave, so the same pair is used here. The bridge sees the key and injects "set coop_save 1"; this thread polls it,
+    // resets it and saves. The file is named "<map>-<n>" so the existing checkpoint sharing picks it up and sends it to the
+    // partner, exactly like an autosave; numbering starts at 50 to stay clear of the game's own autosave numbers.
+    while (!isdefined(level.player))
+        wait 0.2;
+    if (!isdefined(level.coop_saven))
+        level.coop_saven = 50;
+    for (;;)
+    {
+        wait 0.15;
+        if (getcvar("coop_save") != "1")
+            continue;
+        // Only the host saves: the guest cannot create checkpoints in co-op, its save would sit next to the one it receives.
+        if (coop_is_guest())
+        {
+            setcvar("coop_save", "0");
+            coop_dbg("COOPSAVE: ignored - this PC is the guest, only the host saves");
+            continue;
+        }
+        setcvar("coop_save", "0");
+        if (isdefined(level.missionfailed) && level.missionfailed)
+        {
+            coop_dbg("COOPSAVE: the mission has failed, not saving");
+            continue;
+        }
+        if (isdefined(level.isSaving) && level.isSaving)
+        {
+            coop_dbg("COOPSAVE: a save is already running");
+            continue;
+        }
+        m = getcvar("mapname");
+        if (m == "")
+        {
+            coop_dbg("COOPSAVE: no map name, not saving");
+            continue;
+        }
+        n = int(level.coop_saven);
+        level.coop_saven = n + 1;
+        // The ENGINE prefixes the map itself: passing "demolition-52" produced "demolition-demolition-52", which the partner
+        // cannot match to a map. So only the number is passed; the resulting file is "<map>-<n>" exactly like an autosave.
+        nm = "" + n;
+        im = "levelshots/autosave/autosave_" + m + n;
+        coop_dbg("COOPSAVE: saving " + m + "-" + n);
+        level.isSaving = true;
+        id = savegamenocommit(nm, &"AUTOSAVE_AUTOSAVE", im);
+        if (id < 0)
+        {
+            level.isSaving = false;
+            coop_dbg("COOPSAVE: FAILED (savegamenocommit returned " + id + ")");
+            continue;
+        }
+        wait 1.5;
+        commitsave(id);
+        level.isSaving = false;
+        coop_dbg("COOPSAVE: saved " + m + "-" + n + " (id " + id + ")");
+    }
+}
+coop_world_prune()
+{
+    // The two PCs run their own spawners, so one of them ends up with enemies the other never had. Those extras are never killed
+    // by a death packet (the host does not know their ids), so the guest keeps fighting men that do not exist on the host and the
+    // counts drift apart. Here the guest periodically asks for a snapshot and prunes its own tracked actors that never got a
+    // host id: the host does not have them, so they are removed. Conservative on purpose - only actors that were NEVER bound,
+    // alive, near enough for the host to have reported them, and missing from two snapshots in a row.
+    if (getcvar("coop_world_prune") == "off")
+        return;
+    while (!isdefined(level.player))
+        wait 0.2;
+    for (;;)
+    {
+        wait 30;
+        if (!coop_is_guest() || !coop_world_on() || coop_peer_solo())
+            continue;
+        coop_world_ask();
+        wait 3;
+        if (!isdefined(level.coop_went))
+            continue;
+        killed = 0;
+        if (isdefined(level.coop_wlist))
+        {
+            for (i = 0; i < level.coop_wlist.size; i++)
+            {
+                w = level.coop_wlist[i];
+                if (w == "" || !isdefined(level.coop_went[w]))
+                    continue;
+                e = level.coop_went[w];
+                if (!isdefined(e) || !isalive(e) || !isdefined(e.origin))
+                    continue;
+                if (isdefined(e.coop_hostwid))
+                    continue;                                  // the host knows this one: never touch it
+                if (distance(e.origin, level.player.origin) > 2500)
+                    continue;                                  // the host only reports what is near it
+                if (!isdefined(e.coop_miss))
+                    e.coop_miss = 0;
+                e.coop_miss = int(e.coop_miss) + 1;
+                if (int(e.coop_miss) >= 2)
+                {
+                    coop_dbg("COOPW pruned (the host never had it): " + w);
+                    e dodamage(9999, e.origin);
+                    killed = killed + 1;
+                }
+            }
+        }
+        if (killed > 0)
+            coop_dbg("COOPW pruned " + killed + " actor(s) the host does not have");
+    }
+}
 coop_world_request_later()
 {
     // the host may still be loading when the guest starts, so the request is repeated a few times; every answer is idempotent
@@ -3890,7 +4147,7 @@ coop_enemy_watch()
                 // Stage 5, opt-in ("coop_world_freeze on" on the guest): this actor's body is driven by the host, so switch its
                 // own think off. The gate is data only: the bridge keeps entity+0x138 out of reach, and FUN_004DA090 then never
                 // calls the actor's think. Without it a received position is undone by the local AI within seconds.
-                if (won && w != "" && coop_is_guest() && coop_world_pos_on() && getcvar("coop_world_freeze") == "on")
+                if (won && w != "" && coop_is_guest() && coop_world_pos_on() && getcvar("coop_world_freeze") == "on" && !coop_world_hybrid_on())
                 {
                     coop_freeze(ai[i] getentitynumber());
                     ai[i].coop_frozen = 1;
@@ -3941,7 +4198,7 @@ coop_enemy_watch()
             e.coop_frozen = 0;
             coop_dbg("COOPW think released for death: " + wids[i]);
         }
-        if (won && coop_is_guest() && coop_world_pos_on() && getcvar("coop_world_freeze") == "on")
+        if (won && coop_is_guest() && coop_world_pos_on() && getcvar("coop_world_freeze") == "on" && !coop_world_hybrid_on())
         {
             for (i = 0; i < ents.size; i++)
             {
@@ -4035,7 +4292,7 @@ coop_enemy_watch()
         }
         // Stage 5, animation (independent of the position channel): the host ships the actor's animation words, the guest writes
         // them into its own (frozen) copy. Only actors this PC knows a world id for; the bridge skips unchanged words itself.
-        if (won && coop_world_anim_on() && !coop_is_guest())
+        if (won && coop_world_anim_on() && !coop_is_guest() && !coop_world_hybrid_on())   /* in hybrid the body animates itself: the host's words would fight it */
         {
             asent = 0;
             has_peer = (coop_peer_seq() > 0);

@@ -1020,6 +1020,13 @@ static DWORD WINAPI UDP(LPVOID p) {
             if ((InterlockedIncrement(&vdrop) % 100) == 1) LOGF("sync paused: the partner runs another version (%ld world packets dropped)", (long)vdrop);
             continue;
         }
+        if (!strcmp(b, "RR")) {          // the host asks both PCs to go back to the last checkpoint (F9)
+            if (g_mode == 2 && !SoloMirror()) {
+                if (!g_deathPending) LOGF("reload: the host asks for a checkpoint reload");
+                InterlockedExchange(&g_deathPending, 1);
+            }
+            continue;
+        }
         if (!strncmp(b, "WD ", 3)) {     // stage 1: a death that names the actor: "WD <world id> <seq>" (a claim from the guest, the authority from the host)
             char wid[44]; long wseq = 0;
             if (SecWorldPkt(b, wid, sizeof wid, &wseq)) {
@@ -2676,7 +2683,7 @@ static DWORD WINAPI WIN(LPVOID p) {
     FILE* mf = fopen(mpath, "r");
     if (mf) { char b[16] = ""; if (fgets(b, sizeof b, mf) && !_strnicmp(b, "on", 2)) strcpy(mwant, "on"); fclose(mf); }
     DWORD dv = 0, dst = 0, dmouse = 0, dfollow = 0;
-    int g_f8Down = 0, g_f7Down = 0;
+    int g_f8Down = 0, g_f7Down = 0, g_f5Down = 0, g_f9Down = 0;
     PrefsLoad();
     for (int tick = 0;; tick++) {
         SleepQ(100);
@@ -2715,6 +2722,42 @@ static DWORD WINAPI WIN(LPVOID p) {
                 }
             }
         } else if (!(GetAsyncKeyState(VK_F7) & 0x8000)) g_f7Down = 0;
+        /* F5: save the game now. The engine has no manual save of its own in this campaign; the mod does it with the stock
+           savegamenocommit/commitsave pair, so the request only has to reach the script: a console command sets the cvar it polls. */
+        if ((GetAsyncKeyState(VK_F5) & 0x8000) && !g_f5Down) {
+            g_f5Down = 1;
+            HWND gw5 = NULL; EnumWindows(FindWnd, (LPARAM)&gw5);
+            int run5 = 0; DvarInt("sv_running", &run5);
+            if (gw5 && GetForegroundWindow() == gw5 && run5) {
+                if (g_mode != 1) LOGF("save: F5 pressed, but this PC is the guest: only the host saves in co-op");
+                else {
+                    int q5 = CbufAdd("set coop_save 1\n");
+                    LOGF("save: F5 pressed, the mod is asked to save the game: %s", q5 ? "queued" : "FAILED");
+                }
+            }
+        } else if (!(GetAsyncKeyState(VK_F5) & 0x8000)) g_f5Down = 0;
+        /* F9: both PCs go back to the last checkpoint. It reuses the death path that is already proven: this PC raises its own
+           g_deathPending (host loads its newest checkpoint, guest loads coopshared), and the partner is told with a tiny "RR"
+           packet so its parser raises the same flag. */
+        if ((GetAsyncKeyState(VK_F9) & 0x8000) && !g_f9Down) {
+            g_f9Down = 1;
+            HWND gw9 = NULL; EnumWindows(FindWnd, (LPARAM)&gw9);
+            int run9 = 0; DvarInt("sv_running", &run9);
+            if (gw9 && GetForegroundWindow() == gw9 && run9) {
+                if (g_mode != 1) LOGF("reload: F9 pressed, but this PC is not the host: nothing to do");
+                else if (!g_curLoadName[0]) LOGF("reload: F9 pressed, but this PC knows no checkpoint yet");
+                else {
+                    InterlockedExchange(&g_deathPending, 1);
+                    LOGF("reload: F9 pressed, both PCs go back to the checkpoint %s", g_curLoadName);
+                    if (g_peerKnown && g_udpSock != INVALID_SOCKET) {
+                        struct sockaddr_in to9; memset(&to9, 0, sizeof to9);
+                        to9.sin_family = AF_INET; to9.sin_addr.s_addr = g_peerAddr; to9.sin_port = htons((u_short)g_peerPort);
+                        sendto(g_udpSock, "RR", 2, 0, (struct sockaddr*)&to9, sizeof to9);
+                        sendto(g_udpSock, "RR", 2, 0, (struct sockaddr*)&to9, sizeof to9);
+                    }
+                }
+            }
+        } else if (!(GetAsyncKeyState(VK_F9) & 0x8000)) g_f9Down = 0;
         {   /* Alt+F4: clean exit when the game window is in front (the engine swallows Alt+F4 in borderless/fullscreen) */
             static int altF4Down = 0;
             SHORT f4 = GetAsyncKeyState(VK_F4);
