@@ -1284,7 +1284,7 @@ static DWORD WINAPI UDP(LPVOID p) {
         if (nf >= 3) { InterlockedIncrement(&g_rxn); CSV("rx", seq, px_, py_, pz_, pyw_, ""); }
         if (!g_mute && nf >= 3 && fabsf(px_) < 1e6f && fabsf(py_) < 1e6f && fabsf(pz_) < 1e6f && fabsf(pyw_) < 1e6f) {   /* script channel */
             g_peer[0] = px_; g_peer[1] = py_; g_peer[2] = pz_; g_peer[3] = nf >= 4 ? pyw_ : 0.0f;
-            g_peerStance = (nf >= 7 && stn_ >= 0 && stn_ <= 4) ? stn_ : 0;
+            g_peerStance = (nf >= 7 && stn_ >= 0 && stn_ <= 15) ? stn_ : 0;
             if (nf >= 8) g_peerEvt = (LONG)evt_;
             if (nf >= 8 && (evt_ % 8) != 5) g_deathEvt = 0;   /* another event: the next death counts again (the counter restarts after a reload from a save) */
             if (nf >= 8 && (evt_ % 8) == 5 && (LONG)evt_ != g_deathEvt) { g_deathEvt = (LONG)evt_; g_deathPending = 1; LOGF("follow: the peer died (event %d)", (int)evt_); }
@@ -3148,7 +3148,7 @@ static void __cdecl H_coop_publish(void) {              /* coop_publish_state(or
     g_pubParent = (par >= 0 && par < 2048) ? par : 0;
     if (!(fabsf(o[0]) < 1e6f && fabsf(o[1]) < 1e6f && fabsf(o[2]) < 1e6f && fabsf(yaw) < 1e6f)) return;
     g_pub[0] = o[0]; g_pub[1] = o[1]; g_pub[2] = o[2]; g_pub[3] = yaw;
-    { LONG ns = (stance >= 0 && stance <= 4) ? stance : 0; if (ns != g_pubStance) LOGF("script: stance %d -> %d", (int)g_pubStance, (int)ns); g_pubStance = ns; }
+    { LONG ns = (stance >= 0 && stance <= 15) ? stance : 0; if (ns != g_pubStance) LOGF("script: stance %d -> %d", (int)g_pubStance, (int)ns); g_pubStance = ns; }
     if (wid != g_pubWeapon) { LOGF("script: weapon id %d -> %d", (int)g_pubWeapon, wid); g_pubWeapon = (wid >= 0 && wid <= 99) ? wid : 0; }
     if (evt != g_pubEvt) {
         LOGF("script: event %d (counter %d, type %d)", evt, evt / 8, evt % 8); g_pubEvt = evt;
@@ -3172,7 +3172,7 @@ static void __cdecl H_coop_peer_state(void) {           /* vector coop_peer_stat
     float v[3] = { g_peer[0], g_peer[1], g_peer[2] };
     if (SoloMirror()) {
         /* in a vehicle (stance 4) the test puppet sits 45 units to the right of the player on the same deck, otherwise 150 units in front of him */
-        int veh = (g_peerStance == 4);
+        int veh = ((g_peerStance & 7) == 4);
         if (veh) {                       /* in a vehicle: 45 units to the right of the view direction (the link is made once, later turns do not matter) */
             double r = ((double)g_peer[3] - 90.0) * 3.14159265358979 / 180.0;
             v[0] += (float)(cos(r) * 45.0); v[1] += (float)(sin(r) * 45.0);
@@ -3182,7 +3182,7 @@ static void __cdecl H_coop_peer_state(void) {           /* vector coop_peer_stat
     }
     E_AddVector(v);
 }
-static void __cdecl H_coop_peer_yaw(void) { float y = g_peer[3]; if (SoloMirror() && g_peerStance != 4) y = 180.0f; E_AddFloat(y); }   /* solo test on foot: the puppet faces west, toward the player */       /* float coop_peer_yaw() */
+static void __cdecl H_coop_peer_yaw(void) { float y = g_peer[3]; if (SoloMirror() && (g_peerStance & 7) != 4) y = 180.0f; E_AddFloat(y); }   /* solo test on foot: the puppet faces west, toward the player */       /* float coop_peer_yaw() */
 static void __cdecl H_coop_peer_stance(void) {
     static LONG lastRet = -1;
     LONG v = g_peerStance;

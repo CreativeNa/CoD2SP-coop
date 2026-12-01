@@ -1,4 +1,4 @@
-# Build the probe mod for the TEST COPY only.
+﻿# Build the probe mod for the TEST COPY only.
 #
 # How the hook works: the engine calls maps/<level>.gsc::main(). We take the original
 # script from the game's own iwd, rename its main() to coop_orig_main(), and prepend a
@@ -1155,10 +1155,91 @@ coop_fake_grenade(name, st, vel)
     v = vel;
     rest = 0;
     t = 0;
+    ghud = undefined;
+    gptr = undefined;
+    lastdir = -1;
+    if (!smoke && name != "potato")
+    {
+        ghud = newHudElem();
+        ghud.alignX = "center";
+        ghud.alignY = "middle";
+        ghud.horzAlign = "center";
+        ghud.vertAlign = "middle";
+        ghud.x = 0;
+        ghud.y = 55;
+        ghud.alpha = 0;
+        ghud setShader("hud_grenadeicon", 32, 32);
+        gptr = newHudElem();
+        gptr.alignX = "center";
+        gptr.alignY = "middle";
+        gptr.horzAlign = "center";
+        gptr.vertAlign = "middle";
+        gptr.x = 0;
+        gptr.y = 32;
+        gptr.alpha = 0;
+        gptr setShader("coop_grenadeptr_00", 26, 26);
+    }
+    blink = 0;
     while (t < 3.4)
     {
         wait 0.05;
         t = t + 0.05;
+        if (isdefined(ghud) && isdefined(level.player) && isalive(level.player))
+        {
+            if (distance(pos, level.player.origin) < 256)
+            {
+                pa = level.player getplayerangles();
+                pf = anglestoforward((0, pa[1], 0));
+                pr = anglestoright((0, pa[1], 0));
+                dv = vectornormalize((pos[0] - level.player.origin[0], pos[1] - level.player.origin[1], 0));
+                gx = dv[0] * pr[0] + dv[1] * pr[1];
+                gy = 0 - (dv[0] * pf[0] + dv[1] * pf[1]);
+                ghud moveOverTime(0.05);
+                ghud.x = int(gx * 65);
+                ghud.y = int(gy * 65);
+                if (isdefined(gptr))
+                {
+                    gptr moveOverTime(0.05);
+                    gptr.x = int(gx * 88);
+                    gptr.y = int(gy * 88);
+                    ax = abs(gx);
+                    ay = abs(gy);
+                    pdir = 0;
+                    if (ay >= ax * 2.414)
+                    {
+                        if (gy < 0) pdir = 0;
+                        else pdir = 4;
+                    }
+                    else if (ax >= ay * 2.414)
+                    {
+                        if (gx > 0) pdir = 2;
+                        else pdir = 6;
+                    }
+                    else if (gx > 0 && gy < 0) pdir = 1;
+                    else if (gx > 0 && gy >= 0) pdir = 3;
+                    else if (gx <= 0 && gy >= 0) pdir = 5;
+                    else pdir = 7;
+                    if (pdir != lastdir)
+                    {
+                        lastdir = pdir;
+                        gptr setShader("coop_grenadeptr_0" + pdir, 26, 26);
+                    }
+                }
+                blink = blink + 1;
+                if ((blink % 10) < 6)
+                    ghud.alpha = 0.95;
+                else
+                    ghud.alpha = 0.35;
+                if (isdefined(gptr))
+                    gptr.alpha = ghud.alpha;
+            }
+            else
+            {
+                ghud.alpha = 0;
+                if (isdefined(gptr))
+                    gptr.alpha = 0;
+            }
+        }
         if (rest)
             continue;
         v = (v[0], v[1], v[2] - 40);
@@ -1185,6 +1266,10 @@ coop_fake_grenade(name, st, vel)
             pos = np;
         ent moveTo(pos, 0.05);
     }
+    if (isdefined(ghud))
+        ghud destroy();
+    if (isdefined(gptr))
+        gptr destroy();
     if (name == "potato")
     {
         // the potato of the Russian missions is not a weapon: it just lands and is gone after a while
@@ -1428,6 +1513,8 @@ coop_chan_publish()
             st = 0;
         if (coop_player_link() > 0)
             st = 4;
+        if (st <= 2 && level.player playerads() > 0.5)
+            st = st + 8;
         // F8 (the bridge): go to the partner, 60 units beside him; alive and on foot only
         if (coop_pop_teleport() && !dead && coop_peer_seq() > 0 && st != 4 && (!isdefined(level.coop_mgon) || !level.coop_mgon))
         {
@@ -1488,7 +1575,7 @@ $net7Body = $net7Body -replace 'getcvarfloat\("coop_pyaw"\)', 'coop_peer_yaw()'
 # not from a trace starting 512 above the LOCAL player, which hit the roof when the partner was inside a building
 $net7Body = $net7Body -replace 'bulletTrace\(\(rx, ry, po\[2\] \+ 512\), \(rx, ry, po\[2\] - 1024\)', 'bulletTrace((rx, ry, pv[2] + 48), (rx, ry, pv[2] - 96)'
 $net7Body = $net7Body -replace 'gz = po\[2\];', 'gz = pv[2];'
-$net7Body = $net7Body -replace 'puppet moveTo\(\(rx, ry, gz\), 0\.1\);', "if (coop_peer_stance() >= 3)`n                gz = pv[2];`n            if (!isdefined(puppet.coop_veh))`n                puppet moveTo((rx, ry, gz), 0.1);"
+$net7Body = $net7Body -replace 'puppet moveTo\(\(rx, ry, gz\), 0\.1\);', "if ((coop_peer_stance() % 8) >= 3)`n                gz = pv[2];`n            if (!isdefined(puppet.coop_veh))`n                puppet moveTo((rx, ry, gz), 0.1);"
 $net7Body = $net7Body -replace 'rotateTo\(\(0, coop_peer_yaw\(\), 0\)', 'rotateTo((coop_pose_pitch(), coop_peer_yaw(), 0)'
 $net7Body = $net7Body -replace 'puppet rotateTo\(\(coop_pose_pitch\(\), coop_peer_yaw\(\), 0\), 0\.1\);', "if (!isdefined(puppet.coop_veh))`n            puppet rotateTo((coop_pose_pitch(), coop_peer_yaw(), 0), 0.1);"
 # the console log is switched on by the profile (seta logfile "2" in config.cfg of the TEST profile) so that compile errors are logged too; a script may not set it then
@@ -1824,7 +1911,7 @@ coop_pose_move()
     self.coop_wmodel = getweaponmodel("ppsh");
     while (isdefined(self))
     {
-        pstv = coop_peer_stance();
+        pstv = coop_peer_stance() % 8;
         if (pstv == 4 && coop_peer_parent() > 0 && !isdefined(self.coop_veh))
         {
             if (!isdefined(self.coop_vwait) || gettime() > self.coop_vwait)
@@ -1892,9 +1979,9 @@ coop_pose_move()
             }
             else if (ty == 2)
             {
-                if (coop_peer_stance() == 2)
+                if ((coop_peer_stance() % 8) == 2)
                     t = 900;
-                else if (coop_peer_stance() == 1)
+                else if ((coop_peer_stance() % 8) == 1)
                 {
                     self setflaggedanimknobrestart("coop_pose", %crouch_grenade_throw, 1, 0.1, 1);
                     t = int(getanimlength(%crouch_grenade_throw) * 1000);
@@ -1931,7 +2018,7 @@ coop_pose_move()
                     }
                     sfw = anglestoforward((spitch, syaw, 0));
                     seye = self.origin + (0, 0, 60);
-                    if (coop_peer_stance() == 1)
+                    if ((coop_peer_stance() % 8) == 1)
                         seye = self.origin + (0, 0, 40);
                     // the peer's bullets must never hit the local player: when the first thing on the line is the player, the bullet stops 80 units short of him
                     sst = seye + (sfw[0] * 30, sfw[1] * 30, sfw[2] * 30);
@@ -1974,9 +2061,9 @@ coop_pose_move()
                     }
                 }
                 // the gunner pose must be there with the FIRST shot: while the shots keep the loop busy the pose code below never runs
-                if (swid >= 28 && swid <= 32 && coop_p2_ready() && coop_peer_stance() != 4)
+                if (swid >= 28 && swid <= 32 && coop_p2_ready() && (coop_peer_stance() % 8) != 4)
                 {
-                    if (swid == 29 || swid == 31 || coop_peer_stance() == 2)
+                    if (swid == 29 || swid == 31 || (coop_peer_stance() % 8) == 2)
                         self coop_p2_set(11);
                     else
                         self coop_p2_set(9);
@@ -1991,9 +2078,9 @@ coop_pose_move()
                     coop_log("COOPSHOT event " + self.coop_shn + " rounds " + nsh + " suppressed " + nofire + " weapon " + swid + " body " + bd);
                 if (self coop_p2_shot(coop_peer_stance()))
                     wait 0.0;
-                else if (coop_peer_stance() == 2)
+                else if ((coop_peer_stance() % 8) == 2)
                     self setflaggedanimknobrestart("coop_pose", %prone_shoot_straight, 1, 0.05, 1);
-                else if (coop_peer_stance() == 1)
+                else if ((coop_peer_stance() % 8) == 1)
                     self setflaggedanimknobrestart("coop_pose", %crouch_shoot_straight, 1, 0.05, 1);
                 else
                     self setflaggedanimknobrestart("coop_pose", %stand_shoot_straight, 1, 0.05, 1);
@@ -2017,9 +2104,9 @@ coop_pose_move()
                     {
                         // bolt action: the reload clip sped up stands in for working the bolt (placeholder until a real rechamber animation is found)
                         wait 0.3;
-                        if (coop_peer_stance() == 2)
+                        if ((coop_peer_stance() % 8) == 2)
                             t = 300;
-                        else if (coop_peer_stance() == 1)
+                        else if ((coop_peer_stance() % 8) == 1)
                         {
                             self setflaggedanimknobrestart("coop_pose", %crouch_rechamber, 1, 0.1, 1);
                             t = int(getanimlength(%crouch_rechamber) * 1000);
@@ -2054,24 +2141,24 @@ coop_pose_move()
                     continue;
                 }
                 // prone: no reload clip (the standing one would make the puppet get up); it stays in its prone pose
-                if (coop_peer_stance() == 1 && ps && coop_p2_ready())
+                if ((coop_peer_stance() % 8) == 1 && ps && coop_p2_ready())
                 {
                     self coop_p2_set(3);
                     t = coop_p2_len(3);
                     self thread coop_p2_back(1, t);
                 }
-                else if (coop_peer_stance() == 1)
+                else if ((coop_peer_stance() % 8) == 1)
                 {
                     self setflaggedanimknobrestart("coop_pose", %reload_crouch_rifle, 1, 0.1, 1);
                     t = int(getanimlength(%reload_crouch_rifle) * 1000);
                 }
-                else if (coop_peer_stance() != 2 && ps && coop_p2_ready())
+                else if ((coop_peer_stance() % 8) != 2 && ps && coop_p2_ready())
                 {
                     self coop_p2_set(5);
                     t = coop_p2_len(5);
                     self thread coop_p2_back(4, t);
                 }
-                else if (coop_peer_stance() != 2)
+                else if ((coop_peer_stance() % 8) != 2)
                 {
                     if (ps)
                         self setflaggedanimknobrestart("coop_pose", %pt_reload_stand_pistol, 1, 0.1, 1);
@@ -2128,14 +2215,22 @@ coop_pose_move()
         o = self.origin;
         d = distance((o[0], o[1], 0), (last[0], last[1], 0));
         last = o;
-        st = coop_peer_stance();
+        rawst = coop_peer_stance();
+        ads = 0;
+        if (rawst >= 8)
+        {
+            ads = 1;
+            st = rawst - 8;
+        }
+        else
+            st = rawst;
         mv = 0;
         thr = 12;
         if (st == 2)
             thr = 3;
         if (d > thr && !isdefined(self.coop_veh))
             mv = 1;
-        key = st * 2 + mv;
+        key = (st * 2 + mv) * 2 + ads;
         // no weapon in the partner's hands (his weapon id stays 0): the unarmed idle and run clips instead of the rifle-ready pose
         un = 0;
         if (lastw == 0)
@@ -2213,6 +2308,8 @@ coop_pose_move()
                 }
                 else if (ps && coop_p2_ready())
                     p2w = 1;
+                else if (ads)
+                    self setflaggedanimknobrestart("coop_pose", %crouch_aim_straight, 1, 0.2, 1);
                 else
                     self setflaggedanimknobrestart("coop_pose", %crouch_shoot_straight, 1, 0.2, 1);
             }
@@ -2242,6 +2339,8 @@ coop_pose_move()
                 p2w = 4;
             else if (ps)
                 self setflaggedanimknobrestart("coop_pose", %pt_stand_alert_pistol, 1, 0.2, 1);
+            else if (ads)
+                self setflaggedanimknobrestart("coop_pose", %stand_aim_straight, 1, 0.2, 1);
             else
                 self setflaggedanimknobrestart("coop_pose", %stand_alert_2, 1, 0.2, 1);
             self coop_p2_set(p2w);
@@ -2379,6 +2478,15 @@ coop_char_kind()
 coop_precache_character()
 {
     precacheShader("objective_friendly");
+    precacheShader("hud_grenadeicon");
+    precacheShader("coop_grenadeptr_00");
+    precacheShader("coop_grenadeptr_01");
+    precacheShader("coop_grenadeptr_02");
+    precacheShader("coop_grenadeptr_03");
+    precacheShader("coop_grenadeptr_04");
+    precacheShader("coop_grenadeptr_05");
+    precacheShader("coop_grenadeptr_06");
+    precacheShader("coop_grenadeptr_07");
     k = coop_char_kind();
     if (k == "american")
         character\american_ranger_normandy::precache();
@@ -4847,6 +4955,15 @@ if ($Probe -eq 'net5' -or $Probe -eq 'net6' -or $Probe -eq 'net7') {
     New-Item -ItemType Directory -Force -Path (Join-Path $menuOut 'animtrees') | Out-Null
     Copy-Item (Join-Path $PSScriptRoot 'animtrees\coop_puppet.atr') (Join-Path $menuOut 'animtrees\coop_puppet.atr')
     if ($Bank2) { Copy-Item (Join-Path $PSScriptRoot 'animtrees\coop_puppet2.atr') (Join-Path $menuOut 'animtrees\coop_puppet2.atr') }
+    # Embedded 8-direction grenade pointer assets (images + materials) so CoD2Coop.exe is self-contained on guest PCs
+    $gptrB64 = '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'
+    $gptrZip = [System.IO.Path]::GetTempFileName()
+    try {
+        [System.IO.File]::WriteAllBytes($gptrZip, [Convert]::FromBase64String($gptrB64))
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($gptrZip, $menuOut)
+    } finally {
+        Remove-Item $gptrZip -Force -ErrorAction SilentlyContinue
+    }
     # dev: the level stops on the mission briefing and waits for a click. The stock ui/pregame.menu runs
     # 'uiScript playerstart' from the full-screen button's action; this override does the same in onOpen, so the
     # mission starts as soon as the screen appears. Not in the release: -SkipBriefing only.
