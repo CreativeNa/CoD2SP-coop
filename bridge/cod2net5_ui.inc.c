@@ -770,7 +770,13 @@ static DWORD WINAPI WIN(LPVOID p) {
                 else if (!fg && top) SetWindowPos(gw, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
         }
-        if (!dst) { dst = FastDvar("coop_status"); if (dst) LOGF("menu: status dvar found by the engine lookup (%08lX)", dst); }
+        if (!dst) {
+            dst = FastDvar("coop_status");
+            if (dst) {
+                LOGF("menu: status dvar found by the engine lookup (%08lX)", dst);
+                if (g_mode == 0) CbufAdd("set coop_status \"                                        \"\n");
+            }
+        }
         if (!dst && tick % 9 == 1) { Collect(); dst = ResolveCvar("coop_status", 3); if (dst) LOGF("menu: status dvar found (%08lX)", dst); }
         if (dst) PaintStatus(dst);
         if ((g_mode == 1 || g_mode == 2) && g_peerKnown && g_udpSock != INVALID_SOCKET && tick % 18 == 3) {   /* tell the partner which release this is (it warns on a mismatch) */

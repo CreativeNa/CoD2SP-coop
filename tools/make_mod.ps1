@@ -1516,7 +1516,7 @@ coop_chan_publish()
         if (st <= 2 && level.player playerads() > 0.5)
             st = st + 8;
         // F8 (the bridge): go to the partner, 60 units beside him; alive and on foot only
-        if (coop_pop_teleport() && !dead && coop_peer_seq() > 0 && st != 4 && (!isdefined(level.coop_mgon) || !level.coop_mgon))
+        if (coop_pop_teleport() && !dead && coop_peer_seq() > 0 && (st % 8) != 4 && (!isdefined(level.coop_mgon) || !level.coop_mgon))
         {
             tpv = coop_peer_state();
             tp_dst = (tpv[0], tpv[1], tpv[2] + 8);
@@ -2076,7 +2076,7 @@ coop_pose_move()
                     bd = self.coop_p2;
                 if (self.coop_shn % 40 == 1)
                     coop_log("COOPSHOT event " + self.coop_shn + " rounds " + nsh + " suppressed " + nofire + " weapon " + swid + " body " + bd);
-                if (self coop_p2_shot(coop_peer_stance()))
+                if (self coop_p2_shot(coop_peer_stance() % 8))
                     wait 0.0;
                 else if ((coop_peer_stance() % 8) == 2)
                     self setflaggedanimknobrestart("coop_pose", %prone_shoot_straight, 1, 0.05, 1);
@@ -2192,7 +2192,7 @@ coop_pose_move()
             self.coop_near_hid = 1;
         else if (pd > 20)
             self.coop_near_hid = undefined;
-        if (isdefined(level.coop_rhine_hide) || isdefined(self.coop_near_hid))
+        if (isdefined(level.coop_rhine_hide) || isdefined(self.coop_near_hid) || (coop_peer_stance() % 8) == 4)
         {
             self hide();
             if (isdefined(self.coop_b))
@@ -4651,7 +4651,7 @@ $net7Body = $net7Body -replace '(?m)^(\s*)(lastx = rx;)(\r?\n\s*lasty = ry;\r?\n
 $net7Body = $net7Body -replace '(?m)^(\s*)ry = pv\[1\];(\r?\n\s*\r?\n\s*if \(rx != lastx)', "`$1ry = pv[1];`n`$1if (isdefined(level.coop_rhine_hide) || isdefined(puppet.coop_near_hid))`n`$1{`n`$1    puppet hide();`n`$1    if (isdefined(puppet.coop_b))`n`$1        puppet.coop_b hide();`n`$1}`n`$1sq = coop_peer_seq();`n`$1if (sq != lastsq)`n`$1{`n`$1    lastsq = sq;`n`$1    quiet = 0;`n`$1    if (hidden)`n`$1    {`n`$1        if (!isdefined(level.coop_rhine_hide) && !isdefined(puppet.coop_near_hid))`n`$1        {`n`$1            if (isdefined(puppet.coop_p2) && puppet.coop_p2 != 0 && isdefined(puppet.coop_b))`n`$1                puppet.coop_b show();`n`$1            else`n`$1                puppet show();`n`$1        }`n`$1        hidden = 0;`n`$1        iprintln(`"COOPN peer is back`");`n`$1    }`n`$1}`n`$1else`n`$1{`n`$1    quiet = quiet + 1;`n`$1    if (quiet == 100 && !hidden)`n`$1    {`n`$1        puppet hide();`n`$1        if (isdefined(puppet.coop_b))`n`$1            puppet.coop_b hide();`n`$1        hidden = 1;`n`$1        iprintln(`"COOPN peer lost`");`n`$1    }`n`$1}`$2"
 
 $net7Body = $net7Body -replace 'lastsq = coop_peer_seq\(\);', "lastsq = coop_peer_seq();`n    lastst = 0;"
-$net7Body = $net7Body -replace 'if \(rx != lastx \|\| ry != lasty\)', "pst = coop_peer_stance();`n        go = 0;`n        if (rx != lastx || ry != lasty || pst >= 3 || lastst >= 3)`n            go = 1;`n        lastst = pst;`n        if (go)"
+$net7Body = $net7Body -replace 'if \(rx != lastx \|\| ry != lasty\)', "pst = coop_peer_stance() % 8;`n        go = 0;`n        if (rx != lastx || ry != lasty || pst >= 3 || lastst >= 3)`n            go = 1;`n        lastst = pst;`n        if (go)"
 
 $coop = if ($Probe -eq 'puppet') { $puppetBody }
         elseif ($Probe -eq 'follow') { $followBody }
