@@ -1848,11 +1848,42 @@ static void CbufAddRaw(const char* text) {
         pop ebx
     }
 }
+static char g_cbufQ[16][256];
+static volatile LONG g_cbufHead = 0, g_cbufTail = 0;
+static int DvarInt(const char* name, int* out);
+
+static void CbufDrain(void) {
+    if (!g_buildKnown || g_cbufHead == g_cbufTail) return;
+    for (;;) {
+        char cmd[256];
+        EnterCriticalSection(&L);
+        if (g_cbufTail == g_cbufHead) { LeaveCriticalSection(&L); break; }
+        strncpy(cmd, g_cbufQ[g_cbufTail & 15], sizeof cmd - 1);
+        cmd[sizeof cmd - 1] = 0;
+        g_cbufTail++;
+        LeaveCriticalSection(&L);
+        __try { CbufAddRaw(cmd); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+}
+
 static int CbufAdd(const char* text) {
     if (!g_buildKnown) {
         static volatile LONG warned = 0;
         if (!InterlockedExchange(&warned, 1)) LOGF("CbufAdd disabled on unrecognized CoD2SP_s.exe build");
         return 0;
+    }
+    int run = 0;
+    DvarInt("sv_running", &run);
+    if (run) {
+        EnterCriticalSection(&L);
+        if (g_cbufHead - g_cbufTail < 16) {
+            strncpy(g_cbufQ[g_cbufHead & 15], text, 255);
+            g_cbufQ[g_cbufHead & 15][255] = 0;
+            g_cbufHead++;
+            LeaveCriticalSection(&L);
+            return 1;
+        }
+        LeaveCriticalSection(&L);
     }
     __try { CbufAddRaw(text); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
     return 1;
@@ -3814,7 +3845,7 @@ static void __cdecl H_coop_player_link(void) {
 }
 static void __cdecl H_coop_peer_solo(void) { E_AddInt(SoloMirror() ? 1 : 0); }   /* int coop_peer_solo(): 1 when the peer is this very game (JOIN 127.0.0.1) */
 static void __cdecl H_coop_peer_event(void) { E_AddInt((int)g_peerEvt); }   /* int coop_peer_event(): counter*8+type, changes on every melee/grenade of the peer */
-static void __cdecl H_coop_peer_seq(void) { E_AddInt((int)g_peerSeq); }    /* int coop_peer_seq(): changes with every peer packet */
+static void __cdecl H_coop_peer_seq(void) { CbufDrain(); E_AddInt((int)g_peerSeq); }    /* int coop_peer_seq(): changes with every peer packet */
 
 static void __cdecl H_coop_version(void) {              /* string coop_version() */
     LOGF("script: coop_version() was called from GSC");

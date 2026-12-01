@@ -32,62 +32,62 @@ typedef void* (WINAPI *PFN_CREATE)(UINT);
 typedef int (__cdecl *PFN_STOP)(void);
 static PFN_CREATE g_create = NULL;
 
-static char g_dir[MAX_PATH];        // the folder of this proxy (= the game folder), with a trailing backslash
+static WCHAR g_dir[MAX_PATH];       // the folder of this proxy (= the game folder), with a trailing backslash
 static HMODULE g_bridge = NULL;     // the live copy that is loaded right now
-static char g_livePath[MAX_PATH];   // its file name, deleted again after it has been freed
+static WCHAR g_livePath[MAX_PATH];  // its file name, deleted again after it has been freed
 
 static int IsSinglePlayerExe(void) {
-    char exe[MAX_PATH];
-    DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH);
+    WCHAR exe[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
     if (!n || n >= MAX_PATH) return 0;
-    const char* base = strrchr(exe, '\\');
+    const WCHAR* base = wcsrchr(exe, L'\\');
     base = base ? base + 1 : exe;
-    return _stricmp(base, "CoD2SP_s.exe") == 0;
+    return _wcsicmp(base, L"CoD2SP_s.exe") == 0;
 }
 
 // one line "[proxy] hh:mm:ss.mmm text" appended to coop5.log (opened and closed each time: the bridge keeps its own handle)
 static void PLog(const char* fmt, ...) {
-    char path[MAX_PATH], msg[300];
-    _snprintf(path, sizeof path - 1, "%scoop5.log", g_dir); path[sizeof path - 1] = 0;
+    WCHAR path[MAX_PATH]; char msg[300];
+    _snwprintf(path, MAX_PATH - 1, L"%scoop5.log", g_dir); path[MAX_PATH - 1] = 0;
     va_list a; va_start(a, fmt); _vsnprintf(msg, sizeof msg - 1, fmt, a); va_end(a); msg[sizeof msg - 1] = 0;
     SYSTEMTIME t; GetLocalTime(&t);
-    FILE* f = fopen(path, "a");
+    FILE* f = _wfopen(path, L"a");
     if (f) { fprintf(f, "[proxy] %02d:%02d:%02d.%03d %s\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, msg); fclose(f); }
 }
 
 static int StatSrc(FILETIME* ft, DWORD* size) {
-    char src[MAX_PATH];
+    WCHAR src[MAX_PATH];
     WIN32_FILE_ATTRIBUTE_DATA d;
-    _snprintf(src, sizeof src - 1, "%scod2net5.dll", g_dir); src[sizeof src - 1] = 0;
-    if (!GetFileAttributesExA(src, GetFileExInfoStandard, &d)) return 0;
+    _snwprintf(src, MAX_PATH - 1, L"%scod2net5.dll", g_dir); src[MAX_PATH - 1] = 0;
+    if (!GetFileAttributesExW(src, GetFileExInfoStandard, &d)) return 0;
     *ft = d.ftLastWriteTime; *size = d.nFileSizeLow;
     return 1;
 }
 
 // copy cod2net5.dll to a private name and load that copy
 static int LoadLive(void) {
-    char src[MAX_PATH];
+    WCHAR src[MAX_PATH];
     static int counter = 0;
-    _snprintf(src, sizeof src - 1, "%scod2net5.dll", g_dir); src[sizeof src - 1] = 0;
-    _snprintf(g_livePath, sizeof g_livePath - 1, "%scod2net5_live_%lu_%d.dll", g_dir, GetTickCount(), counter++); g_livePath[sizeof g_livePath - 1] = 0;
-    if (!CopyFileA(src, g_livePath, FALSE)) { PLog("cannot copy the bridge (error %lu)", GetLastError()); g_livePath[0] = 0; return 0; }
-    g_bridge = LoadLibraryA(g_livePath);
-    if (!g_bridge) { PLog("cannot load the bridge copy (error %lu)", GetLastError()); DeleteFileA(g_livePath); g_livePath[0] = 0; return 0; }
+    _snwprintf(src, MAX_PATH - 1, L"%scod2net5.dll", g_dir); src[MAX_PATH - 1] = 0;
+    _snwprintf(g_livePath, MAX_PATH - 1, L"%scod2net5_live_%lu_%d.dll", g_dir, GetTickCount(), counter++); g_livePath[MAX_PATH - 1] = 0;
+    if (!CopyFileW(src, g_livePath, FALSE)) { PLog("cannot copy the bridge (error %lu)", GetLastError()); g_livePath[0] = 0; return 0; }
+    g_bridge = LoadLibraryW(g_livePath);
+    if (!g_bridge) { PLog("cannot load the bridge copy (error %lu)", GetLastError()); DeleteFileW(g_livePath); g_livePath[0] = 0; return 0; }
     return 1;
 }
 
 // leftovers of an earlier run that crashed: a loaded copy cannot be deleted (that is fine), a stale one can
 static void RemoveStaleCopies(void) {
-    char pat[MAX_PATH];
-    WIN32_FIND_DATAA fd;
-    _snprintf(pat, sizeof pat - 1, "%scod2net5_live_*.dll", g_dir); pat[sizeof pat - 1] = 0;
-    HANDLE h = FindFirstFileA(pat, &fd);
+    WCHAR pat[MAX_PATH];
+    WIN32_FIND_DATAW fd;
+    _snwprintf(pat, MAX_PATH - 1, L"%scod2net5_live_*.dll", g_dir); pat[MAX_PATH - 1] = 0;
+    HANDLE h = FindFirstFileW(pat, &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
-        char p[MAX_PATH];
-        _snprintf(p, sizeof p - 1, "%s%s", g_dir, fd.cFileName); p[sizeof p - 1] = 0;
-        DeleteFileA(p);
-    } while (FindNextFileA(h, &fd));
+        WCHAR p[MAX_PATH];
+        _snwprintf(p, MAX_PATH - 1, L"%s%s", g_dir, fd.cFileName); p[MAX_PATH - 1] = 0;
+        DeleteFileW(p);
+    } while (FindNextFileW(h, &fd));
     FindClose(h);
 }
 
@@ -104,7 +104,7 @@ static int UnloadLive(void) {
     ClearStubsLocked();
     FreeLibrary(g_bridge); g_bridge = NULL;
     ReleaseSRWLockExclusive(&g_stubLock);
-    if (g_livePath[0]) { DeleteFileA(g_livePath); g_livePath[0] = 0; }
+    if (g_livePath[0]) { DeleteFileW(g_livePath); g_livePath[0] = 0; }
     return 1;
 }
 
@@ -118,10 +118,10 @@ static LPTOP_LEVEL_EXCEPTION_FILTER g_prevFilter = NULL;
 static volatile LONG g_inCrash = 0;
 
 static HANDLE ReportOpen(const char* kind) {
-    char p[MAX_PATH]; SYSTEMTIME t; GetLocalTime(&t);
-    _snprintf(p, sizeof p - 1, "%scoop_%s_%04d%02d%02d-%02d%02d%02d.txt", g_dir, kind, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
-    p[sizeof p - 1] = 0;
-    return CreateFileA(p, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    WCHAR p[MAX_PATH]; SYSTEMTIME t; GetLocalTime(&t);
+    _snwprintf(p, MAX_PATH - 1, L"%scoop_%S_%04d%02d%02d-%02d%02d%02d.txt", g_dir, kind, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    p[MAX_PATH - 1] = 0;
+    return CreateFileW(p, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 }
 static void Out(HANDLE f, const char* fmt, ...) {
     char b[600]; va_list a; DWORD w;
@@ -493,21 +493,21 @@ static DWORD WINAPI Watcher(LPVOID self) {
 
 static BOOL CALLBACK ProxyInitOnce(PINIT_ONCE once, PVOID param, PVOID* ctx) {
     (void)once; (void)param; (void)ctx;
-    char sys[MAX_PATH];
-    UINT n = GetSystemDirectoryA(sys, MAX_PATH);                  // SysWOW64 for a 32-bit process on 64-bit Windows
+    WCHAR sys[MAX_PATH];
+    UINT n = GetSystemDirectoryW(sys, MAX_PATH);                  // SysWOW64 for a 32-bit process on 64-bit Windows
     if (n && n + 12 < MAX_PATH) {
-        strcat(sys, "\\d3d9.dll");
-        HMODULE real = LoadLibraryA(sys);
+        wcscat(sys, L"\\d3d9.dll");
+        HMODULE real = LoadLibraryW(sys);
         if (real) g_create = (PFN_CREATE)GetProcAddress(real, "Direct3DCreate9");
     }
     if (IsSinglePlayerExe()) {
-        char me[MAX_PATH];
-        DWORD mn = GetModuleFileNameA(g_self, me, MAX_PATH);
+        WCHAR me[MAX_PATH];
+        DWORD mn = GetModuleFileNameW(g_self, me, MAX_PATH);
         if (mn && mn < MAX_PATH) {
-            char* sl = strrchr(me, '\\');
+            WCHAR* sl = wcsrchr(me, L'\\');
             if (sl) {
                 sl[1] = 0;
-                strcpy(g_dir, me);
+                wcscpy(g_dir, me);
                 KeepCrashFilter();
                 InstallScriptHooks();
                 HANDLE t = CreateThread(NULL, 0, Watcher, g_self, 0, NULL);
