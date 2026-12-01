@@ -614,7 +614,7 @@ static void ApplyMode(int mode, const char* ip) {
     if (mode == 2) {
         if (!ip || !ip[0] || !_stricmp(ip, "auto")) strcpy(g_prefIp, "auto");
         else if (ValidIPv4(ip)) { strncpy(g_prefIp, ip, sizeof g_prefIp - 1); g_prefIp[sizeof g_prefIp - 1] = 0; }
-        if (!ip || !ip[0] || !_stricmp(ip, "auto")) {
+        if (!ip || !ip[0] || !strcmp(ip, "_") || !_stricmp(ip, "auto")) {
             // no address typed: find the host on the network by its beacon (see BEACON / DISC)
             strcpy(g_peerIp, "(auto: waiting for a host beacon)");
             EnterCriticalSection(&L);
