@@ -153,7 +153,7 @@ static int ReadPort(void) {
     return p;
 }
 
-#define BRIDGE_VERSION "cod2net5 0.7.10"
+#define BRIDGE_VERSION "cod2net5 0.8.0"
 #define BEACON_PORT 27202     // the host announces itself here (UDP broadcast); a guest in "auto" mode listens here
 #define BEACON_MAGIC "COD2COOP1"
 #define MENU_PORT 27201       // both players listen / send here when the in-game menu is used
@@ -297,6 +297,15 @@ static unsigned long long g_peerTok = 0;      /* host: the token of the guest th
 static unsigned long long MyTok(void) {
     if (!g_myTok) { unsigned int a = 0, b = 0; rand_s(&a); rand_s(&b); g_myTok = ((unsigned long long)a << 32) | b; if (!g_myTok) g_myTok = 1; }
     return g_myTok;
+}
+/* 0.8.0 transport envelope: prepend "#<16-hex-token> " to every peer-to-peer UDP packet */
+static int SendPeer(SOCKET s, const char* data, int len, const struct sockaddr_in* to) {
+    if (s == INVALID_SOCKET || !data || len <= 0 || len > 1400) return -1;
+    char buf[1450];
+    int n = _snprintf(buf, sizeof buf, "#%016llx ", MyTok());
+    if (n != 18) return -1;
+    memcpy(buf + 18, data, (size_t)len);
+    return sendto(s, buf, 18 + len, 0, (const struct sockaddr*)to, sizeof *to);
 }
 /* audit F12: test commands ("anim", "level", "C ...") and the loopback address as a partner are accepted only while the file coop_testmode.txt
    exists in the game folder (a build for local tests, LOOPBACK_OK, keeps accepting loopback packets) */
@@ -804,11 +813,35 @@ static DWORD WINAPI UDP(LPVOID p) {
         b[r] = 0;
         double peerSilent = PeerSilentMs();
         int peerStale = peerSilent > PEER_TIMEOUT_MS;
-        {   /* WHO may talk to us. Before this check every packet type ("level <map>" included: it changes the mission) was accepted from ANY address that
-               could reach the port. Now: this PC (the test tools), the partner, and nobody else. A pose packet of a new sender is still handed to the
-               existing "reconnect after 5 s of silence" rule below; before a peer is known only "H" (hello) and pose packets pass. */
+        {   /* 0.8.0 transport envelope: "#<16-hex-token> <payload>" on every peer-to-peer packet.
+               Loopback local test commands ("C ...", "anim ...", "level ...") may arrive without a token. */
             unsigned long fsrc = from.sin_addr.s_addr;
             int isLoop = (fsrc == inet_addr("127.0.0.1"));
+            int hasTok = 0;
+            unsigned long long pktTok = 0;
+            if (r >= 18 && b[0] == '#' && b[17] == ' ') {
+                int hexOk = 1;
+                for (int hi = 1; hi <= 16; hi++) {
+                    char hc = b[hi];
+                    if (!((hc >= '0' && hc <= '9') || (hc >= 'a' && hc <= 'f') || (hc >= 'A' && hc <= 'F'))) { hexOk = 0; break; }
+                }
+                if (hexOk) {
+                    pktTok = strtoull(b + 1, NULL, 16);
+                    if (pktTok != 0) {
+                        hasTok = 1;
+                        memmove(b, b + 18, (size_t)(r - 18 + 1));
+                        r -= 18;
+                    }
+                }
+            }
+            if (!hasTok && !isLoop) {
+                static DWORD lastNoTok = 0; static unsigned long lastNoTokSrc = 0; DWORD tnow = GetTickCount();
+                if (fsrc != lastNoTokSrc || tnow - lastNoTok > 30000) {
+                    lastNoTokSrc = fsrc; lastNoTok = tnow;
+                    LOGF("ignored a packet without 0.8.0 session token from %s (%d bytes)", inet_ntoa(from.sin_addr), r);
+                }
+                continue;
+            }
             int isPose = ((b[0] >= '0' && b[0] <= '9') || b[0] == '-' || b[0] == '.');
             int isHello = (b[0] == 'H' && b[1] == ' ');
             int allowed = isLoop && (TestMode() || LOOPBACK_OK);       /* audit F12: another process on this PC is not the partner unless a test is on */
@@ -821,6 +854,18 @@ static DWORD WINAPI UDP(LPVOID p) {
                 allowed = SecPeerAdmit(g_mode, peerKnownSnap, g_peerAuto, fsrc == peerAddrSnap,
                                        isPose, isHello, tokSnap, b,
                                        peerStale || (peerKnownSnap && fsrc == peerAddrSnap && (isPose || isHello)));
+                if (allowed && hasTok) {
+                    if (g_mode == 2) {
+                        if (tokSnap == 0 || peerStale) {
+                            EnterCriticalSection(&L); g_peerTok = pktTok; LeaveCriticalSection(&L);
+                        } else if (pktTok != tokSnap) {
+                            allowed = 0;
+                        }
+                    } else if (peerKnownSnap && tokSnap != 0 && pktTok != tokSnap) {
+                        if (!((isHello || isPose) && (peerStale || fsrc == peerAddrSnap)))
+                            allowed = 0;
+                    }
+                }
             }
             if (!allowed) {
                 static DWORD lastBadLog = 0; static unsigned long lastBadSrc = 0; DWORD tnow = GetTickCount();
@@ -962,7 +1007,7 @@ static DWORD WINAPI UDP(LPVOID p) {
             char pkt[64]; _snprintf(pkt, sizeof pkt - 1, "V %s", b + 6); pkt[sizeof pkt - 1] = 0;
             struct sockaddr_in to; memset(&to, 0, sizeof to);
             to.sin_family = AF_INET; to.sin_addr.s_addr = inet_addr("127.0.0.1"); to.sin_port = htons((u_short)g_peerPort);
-            if (g_udpSock != INVALID_SOCKET) sendto(g_udpSock, pkt, (int)strlen(pkt), 0, (struct sockaddr*)&to, sizeof to);
+            if (g_udpSock != INVALID_SOCKET) SendPeer(g_udpSock, pkt, (int)strlen(pkt), &to);
             LOGF("test: injected version report '%s'", pkt);
             continue;
         }        if (!strncmp(b, "C rd ", 5) && from.sin_addr.s_addr == inet_addr("127.0.0.1")) {   // dev test from this PC only: "C rd <hexaddr> [ndwords]" logs a read-only dump of game memory
@@ -1266,7 +1311,7 @@ static DWORD WINAPI UDP(LPVOID p) {
             // the sender's LISTENING port, which is the peer port from our own coop_peer.txt
             struct sockaddr_in to = from;
             if (g_hasPeer) to.sin_port = htons((u_short)g_peerPort);
-            sendto(s, e, el, 0, (struct sockaddr*)&to, sizeof to);
+            SendPeer(s, e, el, &to);
             EnterCriticalSection(&L);
             if (g_lastSeq >= 0) {
                 if (seq > g_lastSeq + 1) g_lost += (LONG)(seq - g_lastSeq - 1);
@@ -1670,7 +1715,7 @@ static DWORD WINAPI WORK(LPVOID p) {
                 if (!g_peerKnown || tx == INVALID_SOCKET) len = 0;
                 else { peer.sin_port = htons((u_short)g_peerPort); peer.sin_addr.s_addr = g_peerAddr; }
                 if (len > 0) {
-                    sendto(tx, pkt, len, 0, (struct sockaddr*)&peer, sizeof peer);
+                    SendPeer(tx, pkt, len, &peer);
                     CSV("tx", txn, pv[0], pv[1], pv[2], pv[3], "");
                     InterlockedIncrement(&g_txn);
                     if (txn < 3 || txn % 100 == 0) LOGF("tx %d (script channel): %s", txn, pkt);
@@ -1699,7 +1744,7 @@ static DWORD WINAPI WORK(LPVOID p) {
                     if (!g_peerKnown || tx == INVALID_SOCKET) len = 0;   // nobody to send to yet (host: guest not seen yet)
                     else { peer.sin_port = htons((u_short)g_peerPort); peer.sin_addr.s_addr = g_peerAddr; }
                     if (len > 0) {
-                        sendto(tx, pkt, len, 0, (struct sockaddr*)&peer, sizeof peer);
+                        SendPeer(tx, pkt, len, &peer);
                         CSV("tx", txn, (float)atof(f[0]), (float)atof(f[1]), (float)atof(f[2]), (float)atof(f[3]), "");
                         InterlockedIncrement(&g_txn);
                         if (txn < 3 || txn % 100 == 0) LOGF("tx %d: %s", txn, pkt);
@@ -1982,7 +2027,7 @@ static void MissionFollow(int tick) {
                 char pkt[64]; int len = (hs >= 0 && hs <= 3) ? _snprintf(pkt, sizeof pkt, "M %s %d", mp, hs) : _snprintf(pkt, sizeof pkt, "M %s", mp);
                 struct sockaddr_in to; memset(&to, 0, sizeof to);
                 to.sin_family = AF_INET; to.sin_addr.s_addr = g_peerAddr; to.sin_port = htons((u_short)g_peerPort);
-                sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);
+                SendPeer(g_udpSock, pkt, len, &to);
                 static char shown[40];
                 if (strcmp(shown, mp)) { strcpy(shown, mp); LOGF("follow: announcing the mission '%s' to the guest", mp); }
             }
@@ -2784,8 +2829,8 @@ static DWORD WINAPI WIN(LPVOID p) {
                     if (g_peerKnown && g_udpSock != INVALID_SOCKET) {
                         struct sockaddr_in to9; memset(&to9, 0, sizeof to9);
                         to9.sin_family = AF_INET; to9.sin_addr.s_addr = g_peerAddr; to9.sin_port = htons((u_short)g_peerPort);
-                        sendto(g_udpSock, "RR", 2, 0, (struct sockaddr*)&to9, sizeof to9);
-                        sendto(g_udpSock, "RR", 2, 0, (struct sockaddr*)&to9, sizeof to9);
+                        SendPeer(g_udpSock, "RR", 2, &to9);
+                        SendPeer(g_udpSock, "RR", 2, &to9);
                     }
                 }
             }
@@ -2810,8 +2855,8 @@ static DWORD WINAPI WIN(LPVOID p) {
                 if (g_peerKnown && g_udpSock != INVALID_SOCKET) {
                     struct sockaddr_in to; memset(&to, 0, sizeof to);
                     to.sin_family = AF_INET; to.sin_addr.s_addr = g_peerAddr; to.sin_port = htons((u_short)g_peerPort);
-                    sendto(g_udpSock, "Q", 1, 0, (struct sockaddr*)&to, sizeof to);
-                    sendto(g_udpSock, "Q", 1, 0, (struct sockaddr*)&to, sizeof to);
+                    SendPeer(g_udpSock, "Q", 1, &to);
+                    SendPeer(g_udpSock, "Q", 1, &to);
                     LOGF("resync: asked the host to re-send the keys sent after its checkpoint");
                 }
             }
@@ -2824,8 +2869,8 @@ static DWORD WINAPI WIN(LPVOID p) {
                 if (len > 0 && g_peerKnown && g_udpSock != INVALID_SOCKET) {
                     struct sockaddr_in to; memset(&to, 0, sizeof to);
                     to.sin_family = AF_INET; to.sin_addr.s_addr = g_peerAddr; to.sin_port = htons((u_short)g_peerPort);
-                    sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);
-                    sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);
+                    SendPeer(g_udpSock, pkt, len, &to);
+                    SendPeer(g_udpSock, pkt, len, &to);
                     LOGF("replay: flag re-sent: %s", g_hostFlags[i]);
                 }
                 InterlockedExchange(&g_replayIdx, i + 1); g_replayNext = GetTickCount() + 300;
@@ -2871,19 +2916,19 @@ static DWORD WINAPI WIN(LPVOID p) {
             to.sin_family = AF_INET; to.sin_addr.s_addr = g_peerAddr; to.sin_port = htons((u_short)g_peerPort);
             const char* v = strchr(BRIDGE_VERSION, ' '); v = v ? v + 1 : BRIDGE_VERSION;
             char vp[40]; int vl = _snprintf(vp, sizeof vp - 1, "V %.*s", (int)strcspn(v, " "), v);
-            if (vl > 0) sendto(g_udpSock, vp, vl, 0, (struct sockaddr*)&to, sizeof to);
+            if (vl > 0) SendPeer(g_udpSock, vp, vl, &to);
         }
         if (g_rdySet && (g_mode == 1 || g_mode == 2) && g_peerKnown && g_udpSock != INVALID_SOCKET) {   /* repeat "I am ready" (a lost packet must not hold the partner) */
             struct sockaddr_in to; memset(&to, 0, sizeof to);
             to.sin_family = AF_INET; to.sin_addr.s_addr = g_peerAddr; to.sin_port = htons((u_short)g_peerPort);
             char rp[80]; EnterCriticalSection(&L); int rl = _snprintf(rp, sizeof rp - 1, "R %s %ld", g_rdyMap, (long)g_rdySkill); LeaveCriticalSection(&L);
-            if (rl > 0) sendto(g_udpSock, rp, rl, 0, (struct sockaddr*)&to, sizeof to);
+            if (rl > 0) SendPeer(g_udpSock, rp, rl, &to);
         }
         if (g_mode == 2 && g_peerKnown && g_txn == 0 && g_udpSock != INVALID_SOCKET && tick % 9 == 0) {   /* guest, no mission yet: tell the host we are here */
             struct sockaddr_in to; memset(&to, 0, sizeof to);
             to.sin_family = AF_INET; to.sin_addr.s_addr = g_peerAddr; to.sin_port = htons((u_short)g_peerPort);
             char hp[48]; int hl = _snprintf(hp, sizeof hp - 1, "H 1 T%I64u", MyTok()); if (hl < 0) hl = 0;
-            if (sendto(g_udpSock, hp, hl, 0, (struct sockaddr*)&to, sizeof to) < 0) { static DWORD lastSE; if (GetTickCount() - lastSE > 5000) { lastSE = GetTickCount(); LOGF("send to the host FAILED, error %d", WSAGetLastError()); } }
+            if (SendPeer(g_udpSock, hp, hl, &to) < 0) { static DWORD lastSE; if (GetTickCount() - lastSE > 5000) { lastSE = GetTickCount(); LOGF("send to the host FAILED, error %d", WSAGetLastError()); } }
         }
         BarrierTick();
         ProbeTick();
@@ -3222,8 +3267,8 @@ static void __cdecl H_coop_send_grenade(void) {         /* coop_send_grenade(wea
     if (len > 0 && g_peerKnown && g_udpSock != INVALID_SOCKET) {
         struct sockaddr_in to; memset(&to, 0, sizeof to);
         to.sin_family = AF_INET; to.sin_addr.s_addr = g_peerAddr; to.sin_port = htons((u_short)g_peerPort);
-        sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);
-        sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);
+        SendPeer(g_udpSock, pkt, len, &to);
+        SendPeer(g_udpSock, pkt, len, &to);
         LOGF("grenade sent: %s velocity %.0f %.0f %.0f", nm, v[0], v[1], v[2]);
     }
 }
@@ -3237,7 +3282,7 @@ static void __cdecl H_coop_send_tank(void) {            /* coop_send_tank(origin
     if (len > 0 && g_peerKnown && g_udpSock != INVALID_SOCKET) {
         struct sockaddr_in to; memset(&to, 0, sizeof to);
         to.sin_family = AF_INET; to.sin_addr.s_addr = g_peerAddr; to.sin_port = htons((u_short)g_peerPort);
-        sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);
+        SendPeer(g_udpSock, pkt, len, &to);
     }
 }
 static TankSt TankGet(void) { TankSt s; EnterCriticalSection(&L); s = g_tankIn; LeaveCriticalSection(&L); return s; }
@@ -3309,8 +3354,8 @@ static void __cdecl H_coop_send_flag(void) {            /* coop_send_flag(name):
     if (len > 0 && g_peerKnown && g_udpSock != INVALID_SOCKET) {
         struct sockaddr_in to; memset(&to, 0, sizeof to);
         to.sin_family = AF_INET; to.sin_addr.s_addr = g_peerAddr; to.sin_port = htons((u_short)g_peerPort);
-        sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);
-        sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);
+        SendPeer(g_udpSock, pkt, len, &to);
+        SendPeer(g_udpSock, pkt, len, &to);
         LOGF("flag sent: %s", nm);
     } else LOGF("flag %s NOT sent (no peer yet)", nm);
 }
@@ -3354,8 +3399,8 @@ static void __cdecl H_coop_send_kill(void) {            /* coop_send_kill(origin
     if (len > 0 && g_peerKnown && g_udpSock != INVALID_SOCKET) {
         struct sockaddr_in to; memset(&to, 0, sizeof to);
         to.sin_family = AF_INET; to.sin_addr.s_addr = g_peerAddr; to.sin_port = htons((u_short)g_peerPort);
-        sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);
-        sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);
+        SendPeer(g_udpSock, pkt, len, &to);
+        SendPeer(g_udpSock, pkt, len, &to);
         LOGF("kill event sent #%ld at %.0f %.0f %.0f", (long)id, o[0], o[1], o[2]);
     } else LOGF("kill event #%ld NOT sent (no peer yet)", (long)id);
 }
@@ -3373,8 +3418,8 @@ static void __cdecl H_coop_send_kill_key(void) {        /* coop_send_kill_key(or
     if (len > 0 && g_peerKnown && g_udpSock != INVALID_SOCKET) {
         struct sockaddr_in to; memset(&to, 0, sizeof to);
         to.sin_family = AF_INET; to.sin_addr.s_addr = g_peerAddr; to.sin_port = htons((u_short)g_peerPort);
-        sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);
-        sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);
+        SendPeer(g_udpSock, pkt, len, &to);
+        SendPeer(g_udpSock, pkt, len, &to);
         LOGF("kill event sent #%ld at %.0f %.0f %.0f key %s", (long)id, o[0], o[1], o[2], key[0] ? key : "-");
     } else LOGF("kill event #%ld NOT sent (no peer yet)", (long)id);
 }
@@ -3411,7 +3456,7 @@ static void __cdecl H_coop_send_world(void) {           /* coop_send_world(world
     if (len > 0 && g_peerKnown && g_udpSock != INVALID_SOCKET) {
         struct sockaddr_in to; memset(&to, 0, sizeof to);
         to.sin_family = AF_INET; to.sin_addr.s_addr = g_peerAddr; to.sin_port = htons((u_short)g_peerPort);
-        for (int i = 0; i < 3; i++) sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);   /* UDP may drop one; the receiver drops the copies by sequence number */
+        for (int i = 0; i < 3; i++) SendPeer(g_udpSock, pkt, len, &to);   /* UDP may drop one; the receiver drops the copies by sequence number */
         LOGF("world death sent: %s (seq %ld, %s)", wid, (long)seq, g_mode == 2 ? "a kill claim for the host" : "authoritative (host)");
     } else LOGF("world death %s NOT sent (no peer yet)", wid);
 }
@@ -3442,8 +3487,8 @@ static void __cdecl H_coop_send_world_state(void) {     /* coop_send_world_state
     if (len > 0 && g_peerKnown && g_udpSock != INVALID_SOCKET) {
         struct sockaddr_in to; memset(&to, 0, sizeof to);
         to.sin_family = AF_INET; to.sin_addr.s_addr = g_peerAddr; to.sin_port = htons((u_short)g_peerPort);
-        sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);
-        sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);
+        SendPeer(g_udpSock, pkt, len, &to);
+        SendPeer(g_udpSock, pkt, len, &to);
         static LONG n; if ((InterlockedIncrement(&n) % 25) == 1) LOGF("world health sent: %s %d (packet %ld)", wid, hp, (long)n);
     }
 }
@@ -3464,7 +3509,7 @@ static void __cdecl H_coop_send_world_hit(void) {       /* coop_send_world_hit(w
     if (len > 0 && g_peerKnown && g_udpSock != INVALID_SOCKET) {
         struct sockaddr_in to; memset(&to, 0, sizeof to);
         to.sin_family = AF_INET; to.sin_addr.s_addr = g_peerAddr; to.sin_port = htons((u_short)g_peerPort);
-        for (int i = 0; i < 3; i++) sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);   /* a lost claim is lost damage */
+        for (int i = 0; i < 3; i++) SendPeer(g_udpSock, pkt, len, &to);   /* a lost claim is lost damage */
         static LONG n; if ((InterlockedIncrement(&n) % 25) == 1) LOGF("world damage claim sent: %s %d (claim %ld)", wid, dmg, (long)n);
     } else LOGF("world damage claim %s NOT sent (no peer yet)", wid);
 }
@@ -3504,7 +3549,7 @@ static void __cdecl H_coop_send_player_hit(void) {       /* coop_send_player_hit
     if (len > 0) {
         struct sockaddr_in to; memset(&to, 0, sizeof to);
         to.sin_family = AF_INET; to.sin_addr.s_addr = g_peerAddr; to.sin_port = htons((u_short)g_peerPort);
-        sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);
+        SendPeer(g_udpSock, pkt, len, &to);
         static LONG nph; if ((InterlockedIncrement(&nph) % 100) == 1) LOGF("player hits sent: %s dmg=%d (packet %ld)", wid, dmg, (long)nph);
     }
 }
@@ -3526,7 +3571,7 @@ static void __cdecl H_coop_world_ask(void) {            /* coop_world_ask(): gue
     if (!(g_peerKnown && g_udpSock != INVALID_SOCKET)) { LOGF("world snapshot request NOT sent (no peer yet)"); return; }
     struct sockaddr_in to; memset(&to, 0, sizeof to);
     to.sin_family = AF_INET; to.sin_addr.s_addr = g_peerAddr; to.sin_port = htons((u_short)g_peerPort);
-    for (int i = 0; i < 3; i++) sendto(g_udpSock, "WR", 2, 0, (struct sockaddr*)&to, sizeof to);
+    for (int i = 0; i < 3; i++) SendPeer(g_udpSock, "WR", 2, &to);
     LOGF("world snapshot requested from the host");
 }
 static void __cdecl H_coop_world_resync(void) { E_AddInt((int)InterlockedExchange(&g_wSnapDue, 0)); }   /* int coop_world_resync(): 1 once when the guest asked for a snapshot */
@@ -3551,8 +3596,8 @@ static void __cdecl H_coop_send_world_pos(void) {       /* coop_send_world_pos(w
     if (len > 0 && g_peerKnown && g_udpSock != INVALID_SOCKET) {
         struct sockaddr_in to; memset(&to, 0, sizeof to);
         to.sin_family = AF_INET; to.sin_addr.s_addr = g_peerAddr; to.sin_port = htons((u_short)g_peerPort);
-        sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);
-        sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);
+        SendPeer(g_udpSock, pkt, len, &to);
+        SendPeer(g_udpSock, pkt, len, &to);
         static LONG n; if ((InterlockedIncrement(&n) % 200) == 1) LOGF("world positions sent: %s %d %d %d (packet %ld)", wid, x, y, z, (long)n);
     }
 }
@@ -3773,7 +3818,7 @@ static void __cdecl H_coop_anim_send(void) {             /* coop_anim_send(world
     if (len > 0) {
         struct sockaddr_in to; memset(&to, 0, sizeof to);
         to.sin_family = AF_INET; to.sin_addr.s_addr = g_peerAddr; to.sin_port = htons((u_short)g_peerPort);
-        sendto(g_udpSock, pkt, len, 0, (struct sockaddr*)&to, sizeof to);
+        SendPeer(g_udpSock, pkt, len, &to);
         if ((InterlockedIncrement(&g_animSent) % 500) == 1)
             LOGF("animation: %ld packets sent, %ld throttled by the 120 ms per-actor limit", (long)g_animSent, (long)g_animThrottled);
     }
