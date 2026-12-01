@@ -426,7 +426,7 @@ coop_net2()
     if (getcvar("mapname") == "libya" || getcvar("mapname") == "88ridge")
         return;
     p = level.player;
-    wait 2.0;
+    wait 0.4;
 
     // Wait for the first packet before spawning. The earlier build spawned immediately and then
     // deleted the soldier after 30 s of silence - which is exactly what happens while the bridge
@@ -434,12 +434,12 @@ coop_net2()
     rx = getcvarfloat("coop_px");
     ry = getcvarfloat("coop_py");
     i = 0;
-    while ((rx == 0 && ry == 0) && i < 3000)
+    while ((rx == 0 && ry == 0) && i < 7500)
     {
         rx = getcvarfloat("coop_px");
         ry = getcvarfloat("coop_py");
         i = i + 1;
-        wait 0.2;
+        wait 0.08;
     }
     if (rx == 0 && ry == 0)
     {
@@ -1874,12 +1874,21 @@ coop_pose_move()
             fw = anglestoforward((0, self.angles[1], 0));
             if (ty == 1)
             {
-                self setflaggedanimknobrestart("coop_pose", %stand_aim_straight, 1, 0.1, 1);
-                home = self.origin;
-                self moveTo(home + (fw[0] * 45, fw[1] * 45, 0), 0.12);
-                wait 0.15;
-                self moveTo(home, 0.2);
-                t = 400;
+                if (coop_p2_ready())
+                {
+                    if (lastw > 0 && lastw <= 32 && (level.coop_weps[lastw - 1] == "tt30" || level.coop_weps[lastw - 1] == "luger" || level.coop_weps[lastw - 1] == "colt" || level.coop_weps[lastw - 1] == "webley"))
+                    {
+                        self coop_p2_set(15);
+                        t = coop_p2_len(15);
+                    }
+                    else
+                    {
+                        self coop_p2_set(14);
+                        t = coop_p2_len(14);
+                    }
+                }
+                else
+                    t = 400;
             }
             else if (ty == 2)
             {
@@ -4619,7 +4628,7 @@ coop_rhine_hide_puppet()
 '@
         }
     }
-    elseif ($lv -eq 'decoytown') {
+    elseif ($lv -eq 'decoytown' -or $lv -eq 'toujane_ride') {
         $lvCode = $lvCode -replace 'coop_orig_main\(\)\s*\{', "coop_orig_main()`n{`n`tlevel thread coop_decoytown_hide_puppet();"
         $lvCode += @'
 
@@ -4888,6 +4897,10 @@ play(ent, id)
         ent setflaggedanimknobrestart("coop_p2", %pronemg42gunner_fire_forward_level, 1, 0.05, 1);
     else if (id == 13)
         ent setflaggedanimknobrestart("coop_p2", %death_stand_dropinplace, 1, 0.1, 1);
+    else if (id == 14)
+        ent setflaggedanimknobrestart("coop_p2", %melee_right2left, 1, 0.08, 1);
+    else if (id == 15)
+        ent setflaggedanimknobrestart("coop_p2", %melee_pistol_3, 1, 0.08, 1);
 }
 
 length(id)
@@ -4898,6 +4911,10 @@ length(id)
         return int(getanimlength(%pistol_stand_reload) * 1000);
     if (id == 6)
         return int(getanimlength(%pistol_crouchrun_loop_forward_1) * 1000);
+    if (id == 14)
+        return int(getanimlength(%melee_right2left) * 1000);
+    if (id == 15)
+        return int(getanimlength(%melee_pistol_3) * 1000);
     return 600000;
 }
 '@
